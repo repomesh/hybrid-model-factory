@@ -49,14 +49,32 @@ def prompt_path(model_name_or_path: str, adapter_name_or_path: Optional[str] = N
     return os.path.join(adapter_name_or_path or model_name_or_path, PROMPT_FILE)
 
 
+# What a server does with a prompt longer than max_len (too_long in decision_prompt.json), which is to shorten its
+# state, or to refuse it, as Strands Decider v2's runtime does
+TOO_LONG = ("shorten", "refuse")
+
+
 def save_prompt_settings(
-    folder: str, prompt_format: str, force_bos: bool, max_len: Optional[int], option_labels: str = "numbers"
+    folder: str,
+    prompt_format: str,
+    force_bos: bool,
+    max_len: Optional[int],
+    option_labels: str = "numbers",
+    too_long: Optional[str] = None,
 ) -> str:
-    """Writes the prompt settings a model was trained with to decision_prompt.json in folder, and returns its path."""
+    """
+    Writes the prompt settings a model was trained with to decision_prompt.json in folder, and returns its path.
+    too_long, one of TOO_LONG, is written only when given, and a file without it leaves the choice to the server.
+    """
+    if too_long is not None and too_long not in TOO_LONG:
+        raise ValueError(f"too_long must be one of {TOO_LONG}, got {too_long!r}.")
     path = os.path.join(folder, PROMPT_FILE)
     settings = {"prompt_format": prompt_format, "force_bos": bool(force_bos), "max_len": max_len}
+    settings["option_labels"] = option_labels
+    if too_long is not None:
+        settings["too_long"] = too_long
     with open(path, "w", encoding="utf-8") as f:
-        json.dump({**settings, "option_labels": option_labels}, f, indent=2)
+        json.dump(settings, f, indent=2)
     return path
 
 

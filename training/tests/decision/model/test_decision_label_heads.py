@@ -326,7 +326,10 @@ def test_decision_init_checks_the_head_init(tmp_path):
         base_model_name_or_path=str(tmp_path / "missing"), output_dir=str(tmp_path / "out"),
         decision_head_type="label", decision_head_init="random",
     )
-    with pytest.raises(ValueError, match="initialized with lm_head, not random"):
+    with pytest.raises(ValueError, match="initialized with lm_head or rows_file, not random"):
+        init_decision_model(config)
+    config.decision_head_init = "rows_file"
+    with pytest.raises(ValueError, match="rows_file and decision_label_rows_file go together"):
         init_decision_model(config)
     config.decision_head_type, config.decision_head_init = "pointer", "lm_head"
     with pytest.raises(ValueError, match="initialized with random, not lm_head"):
