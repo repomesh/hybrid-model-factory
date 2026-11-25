@@ -16,9 +16,9 @@ or in Python:
     init_decision_model(config)
 
 The source model is any causal LM that loads with AutoModelForCausalLM, either a stock Transformer
-or one of our Hybrid models. For multimodal checkpoints such as Qwen3.5 and Gemma 4, only the text
-decoder is kept. Gemma 4's checkpoints are loaded with their multimodal class instead, since the causal
-LM class does not load their text weights.
+or one of our Hybrid models. For multimodal checkpoints such as Qwen3.5, Gemma 4, and Inkling 2, only
+the text decoder is kept. Gemma 4's and Inkling 2's checkpoints are loaded with their multimodal class
+instead (MULTIMODAL_CLASSES), since the causal LM class does not load their text weights.
 """
 
 import os
@@ -42,12 +42,15 @@ from .utils import copy_auxiliary_files
 
 logger = get_logger(__name__)
 
-# Gemma 4's model types, and the multimodal class that loads each one's text weights. The 12B is
-# gemma4_unified, a class of its own with the same layout, and the 26B-A4B is gemma4 with a mixture of
-# experts in every layer.
-GEMMA4_CLASSES = {
+# Maps each model type whose checkpoints load only with its multimodal class to that class, whose text decoder is at
+# model.language_model. Gemma 4's 12B is gemma4_unified, a class of its own with the same layout, and its 26B-A4B is
+# gemma4 with a mixture of experts in every layer. Inkling 2 Mini (inkling2_loop) runs its middle layers several
+# times with shared weights, and its checkpoint stores its experts in NVFP4, which transformers loads as bfloat16.
+MULTIMODAL_CLASSES = {
     "gemma4": "Gemma4ForConditionalGeneration",
     "gemma4_unified": "Gemma4UnifiedForConditionalGeneration",
+    "inkling2": "Inkling2ForConditionalGeneration",
+    "inkling2_loop": "Inkling2LoopForConditionalGeneration",
 }
 
 
@@ -217,20 +220,21 @@ def _load_source_model(
 ) -> Tuple[PreTrainedModel, nn.Module, PreTrainedTokenizer]:
     """
     Loads the source model, and returns it with its backbone and its tokenizer. The backbone is the
-    causal LM without its LM head. Gemma 4's checkpoints are multimodal, and the causal LM class leaves
-    their text weights randomly initialized, so they are loaded with their multimodal class, whose
-    text decoder is the backbone. Their vision and audio encoders are not kept.
+    causal LM without its LM head. Gemma 4's and Inkling 2's checkpoints are multimodal, and the causal
+    LM class leaves their text weights randomly initialized or does not load them, so they are loaded
+    with their multimodal class (MULTIMODAL_CLASSES), whose text decoder is the backbone. Their vision
+    and audio encoders are not kept.
 
     Arguments:
         source_path: The source model's folder.
         dtype: The dtype to load it in.
     """
     model_type = AutoConfig.from_pretrained(source_path).model_type
-    if model_type not in GEMMA4_CLASSES:
+    if model_type not in MULTIMODAL_CLASSES:
         causal_lm, tokenizer, _ = load_pretrained_model(source_path, dtype=dtype)
         return causal_lm, causal_lm.base_model, tokenizer
 
-    class_name = GEMMA4_CLASSES[model_type]
+    class_name = MULTIMODAL_CLASSES[model_type]
     if not hasattr(transformers, class_name):
         raise ValueError(
             f"{source_path} is a {model_type} model, which needs transformers' {class_name}, and transformers "
