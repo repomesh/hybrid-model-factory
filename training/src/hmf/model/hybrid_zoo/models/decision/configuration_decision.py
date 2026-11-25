@@ -18,7 +18,7 @@ from transformers.models.auto import CONFIG_MAPPING, AutoConfig
 
 
 # How the backbone can attend over the prompt (decision_attention)
-DECISION_ATTENTION = ("causal", "bidirectional")
+DECISION_ATTENTION = ("causal", "bidirectional", "prefix_bidir")
 
 # The decision heads (decision_head_type). The label heads read the LM head's rows of the options' labels.
 DECISION_HEAD_TYPES = ("pointer", "label", "label_trained", "label_pointer")
@@ -75,11 +75,16 @@ class DecisionConfig(PreTrainedConfig):
             provenance, e.g. to reattach the vision tower of a multimodal source model.
             Defaults to None.
         decision_attention: How the backbone attends over the prompt, which is "causal", as it was
-            pretrained, or "bidirectional", where every token attends to every token of the prompt
-            (padding stays masked). On a hybrid backbone such as Qwen3.5, only the full attention
-            layers become bidirectional, and the recurrent layers stay causal. Bidirectional
-            attention needs a stock Hugging Face backbone and no sequence parallelism. Defaults to
-            "causal".
+            pretrained, "bidirectional", where every token attends to every token of the prompt
+            (padding stays masked), or "prefix_bidir", Strands Decider v2's attention for prompts in
+            two parts (see the strands_chat prompt format), where the state part attends to itself in
+            both directions and never to the question part, and the question part attends to the state
+            and to itself in both directions. In both bidirectional modes, on a backbone with recurrent
+            layers such as Qwen3.5, only the attention layers change, and the recurrent layers stay
+            causal. With prefix_bidir, sliding-window layers attend without their window, as full
+            attention layers do, and the model takes each prompt's prefix_end, the length of its state
+            part. Both bidirectional modes need a stock Hugging Face backbone and no sequence
+            parallelism, and prefix_bidir also needs SDPA or eager attention. Defaults to "causal".
     """
 
     model_type = "hmf_decision"

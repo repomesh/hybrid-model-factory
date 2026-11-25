@@ -78,8 +78,8 @@ class DecisionInitConfig:
             (see data/decision_prompt.py), for the label heads, and starts the pointer of a label_pointer
             head at random with its query projection zero. "auto" is "random" for the pointer head and
             "lm_head" for the label heads. Defaults to "auto".
-        decision_attention: How the backbone attends over the prompt, "causal" or "bidirectional"
-            (see DecisionConfig). Defaults to "causal".
+        decision_attention: How the backbone attends over the prompt, "causal", "bidirectional", or
+            "prefix_bidir" (see DecisionConfig). Defaults to "causal".
         seed: Seed for the head's initialization. If None, the initialization is not seeded and
             differs between runs. Defaults to None.
         copy_auxiliary_files: Whether to copy auxiliary files (e.g., system prompts, tokenizer

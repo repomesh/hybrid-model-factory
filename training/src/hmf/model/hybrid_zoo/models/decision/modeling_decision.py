@@ -24,6 +24,10 @@ left to right, no real position ever reads a pad, and the padding mask changes n
 HMF's hybrid backbones are therefore run without it (see uses_padding_mask), as their sequence
 mixers do not all accept one (e.g. GKA refuses a padding mask in eval mode).
 
+With decision_attention: prefix_bidir, Strands Decider v2's attention, the backbone is given each prompt's prefix_end,
+the length of its state part, and runs under the mask of prefix_bidir_mask on all its attention layers, sliding-window
+layers included, without their window.
+
 Given each prompt's length (seq_lens), a stock backbone with flash attention runs without a mask at all.
 Its attention layers get each prompt's boundaries instead (see varlen_kwargs), computed from the lengths
 on the GPU, and its recurrent layers (Qwen3.5's Gated DeltaNet) read the right-padded prompts as they
@@ -196,6 +200,67 @@ class DecisionModelOutput(ModelOutput):
 
     logits: Optional[torch.FloatTensor] = None
     log_probs: Optional[torch.FloatTensor] = None
+
+
+def prefix_bidir_mask(attention_mask: torch.Tensor, prefix_end: torch.Tensor) -> torch.Tensor:
+    """
+    Returns the prefix_bidir attention mask of right-padded prompts, which Strands Decider v2 builds in
+    prefix_bidir_masks (src/strands_decider/modeling.py) and, for one prompt without padding, in attention_mask
+    (src/strands_decider/core/runtime.py). Each prompt splits at its prefix_end, the length of its state part. A
+    state token attends to every token of the state, in both directions, and never to the question, and a question
+    token attends to the state and to every token of the question. No token attends to padding, and a padding
+    position attends to every real token, so that no row of the mask is empty.
+
+    Args:
+        attention_mask: The padding mask of shape [batch, seq_len], 1 for real tokens.
+        prefix_end: The length of each prompt's state part, of shape [batch].
+
+    Returns:
+        A boolean mask of shape [batch, 1, seq_len, seq_len], True where a query (row) may attend to a key (column).
+    """
+    positions = torch.arange(attention_mask.size(1), device=attention_mask.device)
+    in_state = positions[None, :] < prefix_end.to(positions.device)[:, None]  # [batch, seq_len]
+    # A query in the state sees the state's keys, and any other query sees every key
+    sees = torch.where(in_state[:, :, None], in_state[:, None, :], True)
+    return (sees & attention_mask.bool()[:, None, :])[:, None]
+
+
+def prefix_bidir_layer_masks(
+    config: Any, attention_mask: torch.Tensor, prefix_end: torch.Tensor, dtype: torch.dtype
+) -> dict:
+    """
+    Returns the mask of each layer type of a backbone under prefix_bidir attention, as Strands Decider v2's
+    prefix_bidir_masks gives them. Full and sliding-window attention layers all get the mask of prefix_bidir_mask,
+    so that sliding-window layers attend without their window. Only SDPA and eager attention read the window from
+    the mask alone, so other attention implementations are refused, and eager attention gets the mask as an
+    additive one, 0 where a query may attend and dtype's lowest value elsewhere. Recurrent layers (layer type
+    linear_attention, e.g., Qwen3.5's Gated DeltaNet) get the padding mask and stay causal.
+
+    Args:
+        config: The backbone's config, for its attention implementation and layer types.
+        attention_mask: The padding mask of shape [batch, seq_len], 1 for real tokens.
+        prefix_end: The length of each prompt's state part, of shape [batch].
+        dtype: The dtype of an additive mask.
+
+    Returns:
+        A dict from each of the backbone's layer types to its mask.
+    """
+    attn_implementation = getattr(config, "_attn_implementation", None) or "sdpa"
+    if attn_implementation not in ("sdpa", "eager"):
+        raise ValueError(
+            "decision_attention='prefix_bidir' needs SDPA or eager attention, which read the sliding window from the "
+            f"mask alone, and the backbone uses {attn_implementation}."
+        )
+    layer_types = set(getattr(config, "layer_types", None) or ["full_attention"])
+    unknown = layer_types - {"full_attention", "sliding_attention", "linear_attention"}
+    if unknown:
+        raise ValueError(f"decision_attention='prefix_bidir' does not support layer types {sorted(unknown)}.")
+    allowed = prefix_bidir_mask(attention_mask, prefix_end)
+    mask = allowed
+    if attn_implementation == "eager":
+        mask = torch.zeros(allowed.shape, dtype=dtype, device=allowed.device)
+        mask = mask.masked_fill(~allowed, torch.finfo(dtype).min)
+    return {layer_type: attention_mask if layer_type == "linear_attention" else mask for layer_type in layer_types}
 
 
 def masked_log_softmax(logits: torch.Tensor, option_mask: torch.Tensor) -> torch.Tensor:
@@ -497,10 +562,10 @@ class DecisionModel(PreTrainedModel):
         # Device placement (e.g. device_map="auto") should not split the backbone's layers
         self._no_split_modules = getattr(self.model, "_no_split_modules", None)
         self.pass_attention_mask = uses_padding_mask(self.model)
-        if config.decision_attention == "bidirectional" and not self.pass_attention_mask:
+        if config.decision_attention in ("bidirectional", "prefix_bidir") and not self.pass_attention_mask:
             raise ValueError(
-                f"decision_attention='bidirectional' needs a stock Hugging Face backbone, whose attention takes a "
-                f"4D mask, and {type(self.model).__name__} is one of HMF's hybrid backbones."
+                f"decision_attention={config.decision_attention!r} needs a stock Hugging Face backbone, whose "
+                f"attention takes a 4D mask, and {type(self.model).__name__} is one of HMF's hybrid backbones."
             )
         # Set by the training workflow when sequence parallelism is enabled
         self.sequence_parallel_group = None
@@ -574,6 +639,43 @@ class DecisionModel(PreTrainedModel):
             **kwargs,
         )
 
+    def _prefix_bidir_backbone(
+        self,
+        input_ids: torch.LongTensor,
+        attention_mask: Optional[torch.Tensor],
+        prefix_end: torch.LongTensor,
+        position_ids: Optional[torch.LongTensor],
+        **kwargs,
+    ) -> Any:
+        """
+        Runs the backbone with Strands Decider v2's prefix_bidir attention (decision_attention), with the masks of
+        prefix_bidir_layer_masks. The backbone is given the token ids rather than their embeddings, since Gemma 4
+        E2B's and E4B's per-layer inputs would otherwise be found by comparing every embedding with the whole
+        embedding table, which runs out of memory on long prompts.
+
+        Args:
+            input_ids: Token ids of shape [batch, seq_len], right-padded.
+            attention_mask: Attention mask of shape [batch, seq_len], or None if nothing is padded.
+            prefix_end: The length of each prompt's state part, of shape [batch].
+            position_ids: Optional position ids of shape [batch, seq_len].
+            kwargs: Passed to the backbone.
+
+        Returns:
+            The backbone's output.
+        """
+        if attention_mask is None:
+            attention_mask = torch.ones(input_ids.shape, dtype=torch.long, device=input_ids.device)
+        dtype = self.model.get_input_embeddings().weight.dtype
+        masks = prefix_bidir_layer_masks(self.model.config, attention_mask, prefix_end, dtype)
+        return self.model(
+            input_ids=input_ids,
+            attention_mask=masks,
+            position_ids=position_ids,
+            use_cache=False,
+            return_dict=True,
+            **kwargs,
+        )
+
     def get_input_embeddings(self) -> nn.Module:
         return self.model.get_input_embeddings()
 
@@ -609,6 +711,7 @@ class DecisionModel(PreTrainedModel):
         answer_idx: torch.LongTensor,
         position_ids: Optional[torch.LongTensor] = None,
         seq_lens: Optional[torch.Tensor] = None,
+        prefix_end: Optional[torch.LongTensor] = None,
         **kwargs,
     ) -> DecisionModelOutput:
         """
@@ -627,11 +730,19 @@ class DecisionModel(PreTrainedModel):
                 device. Given, the backbone runs without a mask and makes the CPU wait for nothing (see
                 the module's docstring). It needs a stock backbone with flash attention, and no
                 sequence parallelism.
+            prefix_end: The length of each prompt's state part, of shape [batch], which
+                decision_attention: prefix_bidir needs and the other modes ignore.
             kwargs: Passed to the backbone.
 
         Returns:
             A DecisionModelOutput with the option logits and log-probabilities.
         """
+        prefix_bidir = self.config.decision_attention == "prefix_bidir"
+        if prefix_bidir and prefix_end is None:
+            raise ValueError(
+                "decision_attention='prefix_bidir' needs prefix_end, the length of each prompt's state part (see the "
+                "strands_chat prompt format)."
+            )
         if seq_lens is not None:
             self._check_varlen()
             outputs = self.model(
@@ -650,6 +761,10 @@ class DecisionModel(PreTrainedModel):
             attention_mask = None
 
         group = self.sequence_parallel_group
+        if self.config.decision_attention in ("bidirectional", "prefix_bidir") and group is not None:
+            raise ValueError(
+                f"decision_attention={self.config.decision_attention!r} does not support sequence parallelism."
+            )
         if group is not None:
             sp_size, sp_rank = dist.get_world_size(group), dist.get_rank(group)
             seq_len = input_ids.size(1)
@@ -667,9 +782,9 @@ class DecisionModel(PreTrainedModel):
             attention_mask = None
 
         if self.config.decision_attention == "bidirectional":
-            if group is not None:
-                raise ValueError("decision_attention='bidirectional' does not support sequence parallelism.")
             outputs = self._bidirectional_backbone(input_ids, attention_mask, position_ids, **kwargs)
+        elif prefix_bidir:
+            outputs = self._prefix_bidir_backbone(input_ids, attention_mask, prefix_end, position_ids, **kwargs)
         else:
             outputs = self.model(
                 input_ids=input_ids,
@@ -690,6 +805,11 @@ class DecisionModel(PreTrainedModel):
         Raises if the model cannot run from prompt lengths (seq_lens) instead of a mask, and the first time
         it can, keeps the prompts' boundaries away from its recurrent layers (see _drop_varlen_kwargs).
         """
+        if self.config.decision_attention == "prefix_bidir":
+            raise ValueError(
+                "decision_attention='prefix_bidir' cannot run from prompt lengths (seq_lens), nor through CUDA graphs, "
+                "since it needs a mask and SDPA or eager attention."
+            )
         attn_implementation = getattr(self.model.config, "_attn_implementation", None) or ""
         if not self.pass_attention_mask or not attn_implementation.startswith("flash_attention"):
             raise ValueError(
