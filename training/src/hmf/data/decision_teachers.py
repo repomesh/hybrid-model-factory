@@ -26,7 +26,7 @@ import json
 import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Sequence, Tuple, Type
+from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Sequence, Tuple, Type, Union
 
 import torch
 
@@ -37,7 +37,8 @@ from .decision_prompt import (
     OPTION_LABELS,
     OptionLabels,
     RenderedPrompt,
-    encode_decision_prompt,
+    SegmentedPrompt,
+    encode_prompt,
     get_prompt_format,
     single_token_id,
 )
@@ -299,7 +300,7 @@ class DecisionTeacherPrompt(TeacherPrompt):
             )
         return self._labels[id(tokenizer)](num_options)
 
-    def render(self, tokenizer: "PreTrainedTokenizer", row: Dict[str, Any]) -> RenderedPrompt:
+    def render(self, tokenizer: "PreTrainedTokenizer", row: Dict[str, Any]) -> Union[RenderedPrompt, SegmentedPrompt]:
         """A flat row (see flatten_decision_row, options as tuples) rendered in original order."""
         num_options = len(NOUL_OPTION_NAMES) if row["kind"] == "noul" else len(row["options"])
         return self.prompt_format.render(
@@ -310,7 +311,7 @@ class DecisionTeacherPrompt(TeacherPrompt):
         """The row rendered as in training, in original order, and tokenized."""
         row = flatten_decision_row(row)
         row["options"] = [tuple(option) for option in row["options"] or []]
-        return encode_decision_prompt(tokenizer, self.render(tokenizer, row), force_bos=self.force_bos)
+        return encode_prompt(tokenizer, self.render(tokenizer, row), force_bos=self.force_bos)
 
     def build(self, tokenizer: "PreTrainedTokenizer", row: Dict[str, Any]) -> Optional[TeacherQuery]:
         encoded = self.encode(tokenizer, row)

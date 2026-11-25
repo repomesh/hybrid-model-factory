@@ -171,9 +171,9 @@ class DataArguments:
         default="strands",
         metadata={
             "help": (
-                "Prompt format used to render decision rows (stage `decision`): `strands`, `question_first` (the "
-                "question and options before the state), or `read_twice` (the state and question twice, read in "
-                "the second copy)."
+                "Prompt format used to render decision rows (stage `decision`): `strands`, `strands_chat` (Strands "
+                "Decider v2's Gemma 4 prompt), `question_first` (the question and options before the state), or "
+                "`read_twice` (the state and question twice, read in the second copy)."
             )
         },
     )

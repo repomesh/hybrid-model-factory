@@ -139,7 +139,7 @@ def test_get_prompt_format():
     assert get_prompt_format("strands") is StrandsPromptFormat
     assert get_prompt_format("question_first") is QuestionFirstPromptFormat
     assert get_prompt_format("read_twice") is ReadTwicePromptFormat
-    assert set(DECISION_PROMPT_FORMATS) == {"strands", "question_first", "read_twice"}
+    assert set(DECISION_PROMPT_FORMATS) == {"strands", "question_first", "read_twice", "strands_chat"}
     with pytest.raises(ValueError, match="decision_prompt_format"):
         get_prompt_format("unknown")
 

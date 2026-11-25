@@ -27,7 +27,7 @@ from ..decision_prompt import (
     NOUL_OPTION_NAMES,
     OptionLabels,
     adds_bos_token,
-    encode_decision_prompt,
+    encode_prompt,
     get_prompt_format,
 )
 from .processor_utils import DatasetProcessor
@@ -96,7 +96,13 @@ class DecisionDatasetProcessor(DatasetProcessor):
         num_augmentations = 1 if self.is_eval else self.data_args.decision_num_augmentations
         force_bos = self.data_args.decision_force_bos
 
-        if not force_bos and self.tokenizer.bos_token_id is not None and not adds_bos_token(self.tokenizer):
+        # A segmented prompt starts with its own BOS token
+        if (
+            not force_bos
+            and not prompt_format.SEGMENTED
+            and self.tokenizer.bos_token_id is not None
+            and not adds_bos_token(self.tokenizer)
+        ):
             logger.warning_rank0_once(
                 f"The tokenizer has a BOS token ({self.tokenizer.bos_token}) but does not add it to decision "
                 "prompts. If the model expects one (e.g. an instruction-tuned model whose chat template adds "
@@ -125,7 +131,7 @@ class DecisionDatasetProcessor(DatasetProcessor):
                     examples["_state"][i], instructions, kind, options, option_order=order,
                     labels=option_labels(num_options),
                 )
-                encoded = encode_decision_prompt(self.tokenizer, rendered, force_bos=force_bos)
+                encoded = encode_prompt(self.tokenizer, rendered, force_bos=force_bos)
                 if len(encoded.input_ids) > self.data_args.cutoff_len:
                     num_too_long += 1
                     continue
@@ -135,6 +141,9 @@ class DecisionDatasetProcessor(DatasetProcessor):
                 model_inputs["attention_mask"].append([1] * len(encoded.input_ids))
                 model_inputs["opt_idx"].append(encoded.opt_idx)
                 model_inputs["answer_idx"].append(encoded.answer_idx)
+                # The state part's length, which only segmented prompts have
+                if encoded.prefix_end is not None:
+                    model_inputs["prefix_end"].append(encoded.prefix_end)
                 model_inputs["label"].append(order.index(label))
                 model_inputs["label_dist"].append(self._label_dist(kind, label, order))
                 model_inputs["option_order"].append(order)

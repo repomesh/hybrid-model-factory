@@ -25,13 +25,20 @@ Numbers from 10 on are two tokens for most tokenizers. A decision model can also
 (decision_label_codes), e.g., the 255 codes of a converted Strands Decider v2 model, and its prompts then use
 that list instead of the tokenizer's (see OptionLabels).
 
+Strands Decider v2's prompt, strands_chat (StrandsChatPromptFormat), is for Gemma 4 decision models. It renders a
+row as segments of text and control tokens, in a state part and a question part, which encode_segmented_prompt
+tokenizes apart, as Strands Decider does, and it reads its answer at the prompt's last token. encode_prompt encodes
+the prompts of every format.
+
 Training and inference must use the same format, so both go through this module.
 """
 
 import json
+import weakref
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Type
+from itertools import groupby
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Type, Union
 
 
 if TYPE_CHECKING:
@@ -82,12 +89,56 @@ class EncodedPrompt:
     Args:
         input_ids: Token ids of the prompt.
         opt_idx: Position of the last token of each option's line, in rendered order.
-        answer_idx: Position of the last token of the answer marker.
+        answer_idx: Position of the last token of the answer marker, or of the prompt's last token for a
+            segmented prompt.
+        prefix_end: The number of tokens of a segmented prompt's state part, which the question part follows, or
+            None for the other formats. Defaults to None.
     """
 
     input_ids: List[int]
     opt_idx: List[int]
     answer_idx: int
+    prefix_end: Optional[int] = None
+
+
+class Control(str):
+    """A control token of a segmented prompt, which encode_segmented_prompt puts in by its id, unlike text."""
+
+
+BOS, TURN_OPEN, TURN_CLOSE = Control("<bos>"), Control("<|turn>"), Control("<turn|>")
+
+
+@dataclass(frozen=True)
+class SegmentedPrompt:
+    """
+    A decision row rendered as segments, each a Control or text, in two parts that are tokenized apart: the state
+    part, which every question about the same state shares, and the question part.
+
+    Args:
+        state_segments: The segments of the state part.
+        question_segments: The segments of the question part.
+        option_spans: The (start, end) character span of each option's line, without its newline, in
+            question_text, in rendered order.
+    """
+
+    state_segments: Tuple[str, ...]
+    question_segments: Tuple[str, ...]
+    option_spans: Tuple[Tuple[int, int], ...]
+
+    @property
+    def state_text(self) -> str:
+        """The state part as text, with each control token written as its string."""
+        return "".join(self.state_segments)
+
+    @property
+    def question_text(self) -> str:
+        """The question part as text, with each control token written as its string."""
+        return "".join(self.question_segments)
+
+    @property
+    def text(self) -> str:
+        """The whole prompt as text."""
+        return self.state_text + self.question_text
 
 
 def single_token_id(tokenizer: "PreTrainedTokenizer", text: str) -> Optional[int]:
@@ -236,6 +287,8 @@ class DecisionPromptFormat(ABC):
 
     # Whether the prompt starts with the state block and nothing else of the state follows (see StrandsPromptFormat)
     STATE_FIRST = False
+    # Whether render returns a SegmentedPrompt rather than a RenderedPrompt (see StrandsChatPromptFormat)
+    SEGMENTED = False
 
     @classmethod
     def option_label(cls, position: int) -> str:
@@ -456,11 +509,80 @@ class ReadTwicePromptFormat(StrandsPromptFormat):
         return cls.assemble([state_block, question, state_block, question], 3, spans)
 
 
+class StrandsChatPromptFormat(DecisionPromptFormat):
+    """
+    Strands Decider v2's prompt (strands-chat), a Gemma 4 user turn followed by the start of the model's turn:
+
+        <bos><|turn>user
+        <state>
+        {state}
+        </state>
+        <question type="{kind}">
+        {header}
+        {instructions}
+        <options>
+        A. {name} — {description}
+        B. {name} — {description}
+        </options>
+        Answer with the code of one option.
+        </question><turn|>
+        <|turn>model
+
+    The turn's control tokens are put in by their ids rather than through the chat template, whose 12B, 26B-A4B,
+    and 31B versions add an empty thought channel after "<|turn>model\n" that this prompt leaves out. An empty state
+    or empty instructions leave out their line, and an option's name and description are each collapsed to one line,
+    with an empty name or description left out. The header and the noul options' default descriptions are the
+    strands format's (StrandsPromptFormat). The model reads its answer at the last token, the newline after
+    "model". The state part, up to "</state>\n", and the question part are tokenized apart (see
+    encode_segmented_prompt), so the state's tokens do not depend on the question. Unlike Strands Decider's prompt,
+    this one has no images.
+    """
+
+    SEGMENTED = True
+    HEADERS = StrandsPromptFormat.HEADERS
+    ANSWER_INSTRUCTION = "Answer with the code of one option.\n</question>"
+
+    @classmethod
+    def render(
+        cls,
+        state: Any,
+        instructions: Any,
+        kind: str,
+        options: Sequence[Tuple[str, Optional[str]]],
+        option_order: Optional[Sequence[int]] = None,
+        labels: Optional[Sequence[str]] = None,
+    ) -> SegmentedPrompt:
+        pairs = StrandsPromptFormat._option_pairs(kind, options)
+        if option_order is not None:
+            if sorted(option_order) != list(range(len(pairs))):
+                raise ValueError(f"option_order must be a permutation of range({len(pairs)}), got {option_order}")
+            pairs = [pairs[i] for i in option_order]
+        if labels is not None and len(labels) < len(pairs):
+            raise ValueError(f"{len(labels)} labels for {len(pairs)} options")
+
+        state, instructions = render_content(state), render_content(instructions)
+        state_segments = (BOS, TURN_OPEN, "user\n<state>\n", f"{state}\n" if state else "", "</state>\n")
+
+        text = f'<question type="{kind}">\n{cls.HEADERS[kind]}\n' + (f"{instructions}\n" if instructions else "")
+        text += "<options>\n"
+        option_spans = []
+        for i, (name, desc) in enumerate(pairs):
+            name, desc = " ".join(name.split()), " ".join(render_content(desc).split())
+            label = labels[i] if labels is not None else cls.option_label(i)
+            line = f"{label}." + (f" {name}" if name else "") + (f" — {desc}" if desc else "")
+            option_spans.append((len(text), len(text) + len(line)))
+            text += line + "\n"
+        text += "</options>\n" + cls.ANSWER_INSTRUCTION
+        question_segments = (text, TURN_CLOSE, "\n", TURN_OPEN, "model\n")
+        return SegmentedPrompt(state_segments, question_segments, tuple(option_spans))
+
+
 # Prompt formats, selected by decision_prompt_format
 DECISION_PROMPT_FORMATS: Dict[str, Type[DecisionPromptFormat]] = {
     "strands": StrandsPromptFormat,
     "question_first": QuestionFirstPromptFormat,
     "read_twice": ReadTwicePromptFormat,
+    "strands_chat": StrandsChatPromptFormat,
 }
 
 
@@ -529,3 +651,81 @@ def encode_decision_prompt(
         answer_idx += 1
 
     return EncodedPrompt(input_ids=input_ids, opt_idx=opt_idx, answer_idx=answer_idx)
+
+
+# The tokenizers that check_gemma4_control_tokens has passed, so that each is checked once
+_CHECKED_TOKENIZERS: "weakref.WeakSet" = weakref.WeakSet()
+
+
+def _encode_segments(
+    tokenizer: "PreTrainedTokenizer", segments: Sequence[str]
+) -> Tuple[List[int], List[Tuple[int, int]]]:
+    """
+    The token ids of a prompt part's segments, with each token's character span in the part's text. Each control
+    token is its id from GEMMA4_CONTROL_TOKEN_IDS, with an empty span, and each run of text between them is encoded
+    on its own, with the special tokens split, so that request text that spells a control token stays text.
+    """
+    input_ids: List[int] = []
+    offsets: List[Tuple[int, int]] = []
+    position = 0
+    for is_control, run in groupby(segments, key=lambda segment: isinstance(segment, Control)):
+        run = list(run)
+        if is_control:
+            for control in run:
+                input_ids.append(GEMMA4_CONTROL_TOKEN_IDS[control])
+                offsets.append((position, position))
+                position += len(control)
+            continue
+        text = "".join(run)
+        if text:
+            encoding = tokenizer(text, add_special_tokens=False, split_special_tokens=True, return_offsets_mapping=True)
+            input_ids += list(encoding["input_ids"])
+            offsets += [(position + start, position + end) for start, end in encoding["offset_mapping"]]
+        position += len(text)
+    return input_ids, offsets
+
+
+def encode_segmented_prompt(tokenizer: "PreTrainedTokenizer", prompt: SegmentedPrompt) -> EncodedPrompt:
+    """
+    Tokenizes a segmented prompt as Strands Decider v2 does, with the state part and the question part encoded
+    apart, each run of text on its own, with the special tokens split and no special tokens added, and the control
+    tokens put in by their ids. The tokenizer must be Gemma 4's (see check_gemma4_control_tokens), and since the
+    prompt starts with its own BOS token, force_bos does not apply to it.
+
+    Args:
+        tokenizer: A fast tokenizer (offset mappings are required).
+        prompt: The output of a segmented prompt format.
+
+    Returns:
+        The EncodedPrompt, whose answer_idx is the last token and whose prefix_end is the state part's length.
+    """
+    if not getattr(tokenizer, "is_fast", False):
+        raise ValueError("encode_segmented_prompt needs a fast tokenizer for offset mappings.")
+    if tokenizer not in _CHECKED_TOKENIZERS:
+        check_gemma4_control_tokens(tokenizer)
+        _CHECKED_TOKENIZERS.add(tokenizer)
+
+    state_ids, _ = _encode_segments(tokenizer, prompt.state_segments)
+    question_ids, offsets = _encode_segments(tokenizer, prompt.question_segments)
+    opt_idx = [_last_token_in_span(offsets, start, end) for start, end in prompt.option_spans]
+    if min(opt_idx, default=0) < 0:
+        raise ValueError("A token span of the prompt is empty, so the decision model cannot read the prompt.")
+    prefix_end = len(state_ids)
+    return EncodedPrompt(
+        input_ids=state_ids + question_ids,
+        opt_idx=[prefix_end + position for position in opt_idx],
+        answer_idx=prefix_end + len(question_ids) - 1,
+        prefix_end=prefix_end,
+    )
+
+
+def encode_prompt(
+    tokenizer: "PreTrainedTokenizer", rendered: Union[RenderedPrompt, SegmentedPrompt], force_bos: bool = False
+) -> EncodedPrompt:
+    """
+    Tokenizes the output of any prompt format, a SegmentedPrompt with encode_segmented_prompt (which ignores
+    force_bos) and a RenderedPrompt with encode_decision_prompt.
+    """
+    if isinstance(rendered, SegmentedPrompt):
+        return encode_segmented_prompt(tokenizer, rendered)
+    return encode_decision_prompt(tokenizer, rendered, force_bos=force_bos)

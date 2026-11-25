@@ -529,7 +529,7 @@ Tokenize decision data with `hmf preprocess` and `stage: decision` (see [example
 
 | argument | default | description |
 | --- | --- | --- |
-| `decision_prompt_format` | `strands` | The prompt format that rows are rendered in, which is `strands`, `question_first`, or `read_twice` (see [Decision Prompt Formats](#decision-prompt-formats) below). Evaluation and serving must use the format the model was trained with. |
+| `decision_prompt_format` | `strands` | The prompt format that rows are rendered in, which is `strands`, `strands_chat`, `question_first`, or `read_twice` (see [Decision Prompt Formats](#decision-prompt-formats) below). Evaluation and serving must use the format the model was trained with. |
 | `decision_num_augmentations` | 1 | Augmentations of each training row. An augmentation is one augmented copy of a row, rendered with its options in one order (shuffled for `noul` and `choice`, possibly reversed for `score`) and one phrasing of its question. Epoch e trains on augmentation e (modulo the number of augmentations). |
 | `decision_shuffle_options` | true | Shuffle the options of `noul` and `choice` rows. |
 | `decision_reverse_score_prob` | 0.5 | Probability of reversing a `score` row's rubric (and its label). `score` options are otherwise never shuffled. |
@@ -544,15 +544,16 @@ The Strands Decider training data is registered as `strands_*` datasets, read fr
 
 ### Decision Prompt Formats
 
-Decision rows can be rendered in three prompt formats, `strands`, `question_first`, and `read_twice`, chosen with `decision_prompt_format`, which differ in where the state goes relative to the question. The decision model reads the hidden state at the last token of each option's line and at the answer marker, so the order decides what those tokens have seen, under causal attention:
+Decision rows can be rendered in four prompt formats, `strands`, `strands_chat`, `question_first`, and `read_twice`, chosen with `decision_prompt_format`, which differ in where the state goes relative to the question and in how the prompt is tokenized. The decision model reads the hidden state at the last token of each option's line and at the answer marker, so the order decides what those tokens have seen, under causal attention:
 
 | `decision_prompt_format` | layout | what each option's line sees | length |
 | --- | --- | --- | --- |
 | `strands` (Strands Decider's) | `<state>…</state>` `<question>…<options>1. … 2. …</options></question>` `<answer>` | the state and the question | 1× |
 | `question_first` | `<question>…<options>1. … 2. …</options></question>` `<state>…</state>` `<answer>` | the question only, since the state comes after it | 1× |
 | `read_twice` | the `strands` prompt twice in a row, then `<answer>` | the whole first copy, and the state and question again | about 2× |
+| `strands_chat` (Strands Decider v2's) | `<bos><|turn>user` `<state>…</state>` `<question>…<options>A. … B. …</options>Answer with the code of one option.</question><turn|>` `<|turn>model` | the state and the question | 1× |
 
-In `read_twice`, the decision model reads the option lines of the second copy. Its prompt is about twice as long, so it costs about twice as much to train and to run. With `decision_attention: bidirectional` (set in the `hmf decision-init` config), every token sees the whole prompt in the full attention layers, so the column on what each option's line sees holds for causal attention only. Training saves the format in `decision_prompt.json`, which evaluation and serving then use by default (see [src/hmf/eval/decision/README.md](../src/hmf/eval/decision/README.md)).
+`strands_chat` is the prompt of Strands Decider v2's Gemma 4 models, for decision models converted from them. It writes out Gemma 4's chat turn with the control tokens put in by their ids, tokenizes the state part (up to `</state>`) and the question part apart, each run of text on its own with the special tokens split, so that text in a row never becomes a control token, and reads the answer at the last token, the newline after `model`. It needs Gemma 4's tokenizer, and the state part's length is saved with each tokenized row as `prefix_end`. In `read_twice`, the decision model reads the option lines of the second copy. Its prompt is about twice as long, so it costs about twice as much to train and to run. With `decision_attention: bidirectional` (set in the `hmf decision-init` config), every token sees the whole prompt in the full attention layers, so the column on what each option's line sees holds for causal attention only. Training saves the format in `decision_prompt.json`, which evaluation and serving then use by default (see [src/hmf/eval/decision/README.md](../src/hmf/eval/decision/README.md)).
 
 ### Decision Labels
 

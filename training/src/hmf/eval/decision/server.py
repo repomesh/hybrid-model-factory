@@ -42,9 +42,10 @@ with --raw. The questions of a request are answered in one forward pass.
 A prompt longer than the window (--max_len) is shortened, unless --strict_window is set. With the strands
 prompt format, it is shortened as Strands Decider's server shortens it: the question and its options keep all
 their tokens (up to 3/4 of the window), and the state is cut to fit, from its end. With the other formats, whose
-prompts do not start with the state alone (question_first, read_twice), the prompt is rendered again with the state
-cut from its end, at a token boundary, to the longest that fits, and the question and its options keep all their
-tokens. Without truncation, a prompt is tokenized exactly as in training.
+prompts do not start with the state block alone (question_first, read_twice, and strands_chat, which is Strands
+Decider v2's), the prompt is rendered again with the state cut from its end, at a token boundary, to the longest
+that fits, and the question and its options keep all their tokens. Without truncation, a prompt is tokenized
+exactly as in training.
 """
 
 import ipaddress
@@ -62,8 +63,9 @@ from ...data.decision_prompt import (
     NOUL_OPTION_NAMES,
     EncodedPrompt,
     RenderedPrompt,
+    SegmentedPrompt,
     _last_token_in_span,
-    encode_decision_prompt,
+    encode_prompt,
     render_content,
 )
 from ...extras import logging
@@ -218,15 +220,17 @@ class DecisionServer:
             "device": self.predictor.device,
         }
 
-    def _render(self, row: Dict[str, Any]) -> Tuple[RenderedPrompt, Dict[str, Any]]:
+    def _render(self, row: Dict[str, Any]) -> Tuple[Union[RenderedPrompt, SegmentedPrompt], Dict[str, Any]]:
         """A question's prompt, and its row (state, instructions, kind, and options), for shortening it if needed."""
         flat = flatten_decision_row(row)
         flat["options"] = [tuple(option) for option in flat["options"] or []]
         return self.prompt.render(self.tokenizer, flat), flat
 
-    def _encode(self, rendered: List[RenderedPrompt], rows: List[Dict[str, Any]]) -> List[EncodedPrompt]:
+    def _encode(
+        self, rendered: List[Union[RenderedPrompt, SegmentedPrompt]], rows: List[Dict[str, Any]]
+    ) -> List[EncodedPrompt]:
         """The questions' prompts as model inputs, shortened to the window if they do not fit."""
-        encoded = [encode_decision_prompt(self.tokenizer, r, force_bos=self.prompt.force_bos) for r in rendered]
+        encoded = [encode_prompt(self.tokenizer, r, force_bos=self.prompt.force_bos) for r in rendered]
         if self.max_len is None or all(len(e.input_ids) <= self.max_len for e in encoded):
             return encoded  # tokenized exactly as in training
         if self.strict_window:
@@ -247,7 +251,7 @@ class DecisionServer:
         def encode(num_tokens: int) -> EncodedPrompt:
             cut = state[: offsets[num_tokens - 1][1]] if num_tokens > 0 else ""
             rendered = self.prompt.render(self.tokenizer, {**row, "state": cut})
-            return encode_decision_prompt(self.tokenizer, rendered, force_bos=self.prompt.force_bos)
+            return encode_prompt(self.tokenizer, rendered, force_bos=self.prompt.force_bos)
 
         best = encode(0)
         if len(best.input_ids) > self.max_len:
