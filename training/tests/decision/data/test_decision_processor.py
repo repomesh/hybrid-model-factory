@@ -34,6 +34,8 @@ def _data_args(**overrides) -> SimpleNamespace:
         decision_ordinal_smoothing=0.1,
         decision_force_bos=False,
         decision_option_labels="numbers",
+        decision_label_codes=None,
+        decision_label_token_ids=None,
         cutoff_len=4096,
     )
     args.update(overrides)
@@ -166,6 +168,43 @@ def test_letter_labels():
         )
         assert row["input_ids"] == encode_decision_prompt(tokenizer, rendered).input_ids
         assert "A. " in rendered.text and "1. " not in rendered.text
+
+
+def test_letter_labels_from_model_codes():
+    # A model that saves its label codes gets its options labeled with them, in its order, not the tokenizer's
+    codes = ("D", "C", "B", "A", "E")
+    tokenizer = _tiny_tokenizer(words=tuple(chr(ord("A") + i) for i in range(26)))
+    processor = _processor(
+        tokenizer=tokenizer, decision_option_labels="letters", decision_label_codes=list(codes),
+        decision_vary_instructions=False,
+    )
+    for row in _rows(processor.preprocess_dataset(_batch())):
+        source_row = ROWS[row["row_index"]]
+        rendered = get_prompt_format("strands").render(
+            source_row["_state"], source_row["_instructions"], source_row["_kind"],
+            source_row["_options"], option_order=row["option_order"], labels=codes[: len(row["opt_idx"])],
+        )
+        assert row["input_ids"] == encode_decision_prompt(tokenizer, rendered).input_ids
+        lines = [rendered.text[start:end] for start, end in rendered.option_spans]
+        assert [line.split(".")[0] for line in lines] == list(codes[: len(lines)])
+
+
+def test_model_codes_need_their_saved_token_ids():
+    codes = ["D", "C", "B", "A", "E"]
+    tokenizer = _tiny_tokenizer(words=tuple(chr(ord("A") + i) for i in range(26)))
+    token_ids = [tokenizer.convert_tokens_to_ids(code) for code in codes]
+    processor = _processor(
+        tokenizer=tokenizer, decision_option_labels="letters", decision_label_codes=codes,
+        decision_label_token_ids=token_ids,
+    )
+    assert _rows(processor.preprocess_dataset(_batch()))
+    # Token ids that the tokenizer does not give the codes, as a model saved with another tokenizer would have
+    processor = _processor(
+        tokenizer=tokenizer, decision_option_labels="letters", decision_label_codes=codes,
+        decision_label_token_ids=token_ids[::-1],
+    )
+    with pytest.raises(ValueError, match="not the tokenizer the model was made with"):
+        processor.preprocess_dataset(_batch())
 
 
 def test_option_orders():

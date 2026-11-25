@@ -87,7 +87,12 @@ class DecisionDatasetProcessor(DatasetProcessor):
 
     def preprocess_dataset(self, examples: dict[str, list[Any]]) -> dict[str, list[Any]]:
         prompt_format = get_prompt_format(self.data_args.decision_prompt_format)
-        option_labels = OptionLabels(self.data_args.decision_option_labels, self.tokenizer)
+        option_labels = OptionLabels(
+            self.data_args.decision_option_labels,
+            self.tokenizer,
+            codes=self.data_args.decision_label_codes,
+            token_ids=self.data_args.decision_label_token_ids,
+        )
         num_augmentations = 1 if self.is_eval else self.data_args.decision_num_augmentations
         force_bos = self.data_args.decision_force_bos
 

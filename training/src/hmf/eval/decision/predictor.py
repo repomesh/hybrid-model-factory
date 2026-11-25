@@ -60,13 +60,31 @@ def save_prompt_settings(
     return path
 
 
-def head_option_labels(model_name_or_path: str) -> Optional[str]:
-    """The labels a decision model's head reads (letters for a label head), or None for the pointer head."""
+def _head_setting(model_name_or_path: str, key: str) -> Any:
+    """A setting of a decision model's head in its config.json, or None if it has none."""
     path = os.path.join(model_name_or_path, "config.json")
     if not os.path.isfile(path):
         return None
     with open(path, encoding="utf-8") as f:
-        return json.load(f).get("decision_option_labels")
+        return json.load(f).get(key)
+
+
+def head_option_labels(model_name_or_path: str) -> Optional[str]:
+    """The labels a decision model's head reads (letters for a label head), or None for the pointer head."""
+    return _head_setting(model_name_or_path, "decision_option_labels")
+
+
+def head_label_codes(model_name_or_path: str) -> Optional[List[str]]:
+    """
+    The letter codes of a decision model's label head, in row order, or None if it saves none, which is the case for
+    the pointer head and for label heads that read the tokenizer's letter codes (see OptionLabels).
+    """
+    return _head_setting(model_name_or_path, "decision_label_codes")
+
+
+def head_label_token_ids(model_name_or_path: str) -> Optional[List[int]]:
+    """The token ids of a decision model's label codes, in row order, or None if it saves none."""
+    return _head_setting(model_name_or_path, "decision_label_token_ids")
 
 
 def resolve_prompt_settings(

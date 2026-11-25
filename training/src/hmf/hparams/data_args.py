@@ -187,6 +187,26 @@ class DataArguments:
             )
         },
     )
+    decision_label_codes: list[str] | None = field(
+        default=None,
+        init=False,
+        metadata={
+            "help": (
+                "The letter codes of the model's label head, which the options are labeled with, derived from "
+                "the model's decision_label_codes. Do not specify it."
+            )
+        },
+    )
+    decision_label_token_ids: list[int] | None = field(
+        default=None,
+        init=False,
+        metadata={
+            "help": (
+                "The token ids of the model's label codes, which the tokenizer must encode the codes as, derived "
+                "from the model's decision_label_token_ids. Do not specify it."
+            )
+        },
+    )
     decision_num_augmentations: int = field(
         default=1,
         metadata={

@@ -313,16 +313,25 @@ class LabelHead(nn.Module):
     hmf decision-init copies the rows from the source causal LM, so the untrained head gives the source LM's own
     next-token distribution over the labels, renormalized over the question's options. Frozen rows are a buffer,
     saved with the model, so that only the backbone trains, and trainable rows are a parameter. Like the pointer
-    head, the label head computes in float32.
+    head, the label head computes in float32, and with logits_dtype "bfloat16", it rounds <w_k, h_answer> as a
+    bfloat16 matrix product does, before the cap (see decision_label_logits).
 
     Args:
         hidden_size: The hidden size of the backbone.
         num_labels: The number of rows, which is the most options a question can have.
         trainable: Whether the rows are trained. Defaults to False.
         softcap: The cap of the logits, or None. Defaults to None.
+        logits_dtype: The precision of the logits before the cap, "float32" or "bfloat16". Defaults to "float32".
     """
 
-    def __init__(self, hidden_size: int, num_labels: int, trainable: bool = False, softcap: Optional[float] = None):
+    def __init__(
+        self,
+        hidden_size: int,
+        num_labels: int,
+        trainable: bool = False,
+        softcap: Optional[float] = None,
+        logits_dtype: str = "float32",
+    ):
         super().__init__()
         rows = torch.zeros(num_labels, hidden_size)
         if trainable:
@@ -330,6 +339,7 @@ class LabelHead(nn.Module):
         else:
             self.register_buffer("rows", rows)
         self.softcap = softcap
+        self.bf16_logits = logits_dtype == "bfloat16"
         # No dropout: the rows are pretrained, and an untrained head must equal the source LM
         self.dropout = nn.Identity()
         for module in self.modules():
@@ -364,7 +374,14 @@ class LabelHead(nn.Module):
         if num_options > self.rows.size(0):
             raise ValueError(f"The label head reads at most {self.rows.size(0)} options, got {num_options}.")
         with torch.autocast(device_type=answer_states.device.type, enabled=False):
-            logits = answer_states.float() @ self.rows[:num_options].float().T
+            states, rows = answer_states.float(), self.rows[:num_options].float()
+            if self.bf16_logits:
+                # As in a bfloat16 matrix product, the inputs are rounded to bfloat16, their products (exact in
+                # float32) are summed in float32, and the sum is rounded to bfloat16 once
+                states, rows = states.bfloat16().float(), rows.bfloat16().float()
+                logits = (states @ rows.T).bfloat16().float()
+            else:
+                logits = states @ rows.T
             if self.softcap:
                 logits = self.softcap * torch.tanh(logits / self.softcap)
         return logits.masked_fill(~option_mask, MASK_VALUE)
@@ -382,6 +399,7 @@ class LabelPointerHead(nn.Module):
         hidden_size: The hidden size of the backbone.
         num_labels: The number of label rows.
         softcap: The cap of the label logits, or None. The pointer's scores are not capped.
+        logits_dtype: The precision of the label logits before the cap (see LabelHead).
         dim, use_norm, dropout: The pointer head's (see PointerHead).
     """
 
@@ -390,12 +408,13 @@ class LabelPointerHead(nn.Module):
         hidden_size: int,
         num_labels: int,
         softcap: Optional[float] = None,
+        logits_dtype: str = "float32",
         dim: int = 256,
         use_norm: bool = True,
         dropout: float = 0.05,
     ):
         super().__init__()
-        self.label = LabelHead(hidden_size, num_labels, trainable=False, softcap=softcap)
+        self.label = LabelHead(hidden_size, num_labels, trainable=False, softcap=softcap, logits_dtype=logits_dtype)
         self.pointer = PointerHead(hidden_size, dim=dim, use_norm=use_norm, dropout=dropout)
         self.dropout = self.pointer.dropout
 
@@ -429,6 +448,7 @@ def build_head(config: DecisionConfig) -> nn.Module:
             config.decision_num_labels,
             trainable=config.decision_head_type == "label_trained",
             softcap=config.decision_label_softcap,
+            logits_dtype=config.decision_label_logits,
         )
     pointer_kwargs = {
         "dim": config.decision_head_dim,
@@ -437,7 +457,11 @@ def build_head(config: DecisionConfig) -> nn.Module:
     }
     if config.decision_head_type == "label_pointer":
         return LabelPointerHead(
-            hidden_size, config.decision_num_labels, softcap=config.decision_label_softcap, **pointer_kwargs
+            hidden_size,
+            config.decision_num_labels,
+            softcap=config.decision_label_softcap,
+            logits_dtype=config.decision_label_logits,
+            **pointer_kwargs,
         )
     return PointerHead(hidden_size=hidden_size, **pointer_kwargs)
 

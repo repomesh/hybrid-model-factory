@@ -257,24 +257,46 @@ class DecisionTeacherPrompt(TeacherPrompt):
         force_bos: Whether to start the prompt with the BOS token (see decision_force_bos).
         option_labels: How the options are labeled, "numbers" or "letters" (see decision_option_labels).
             Defaults to "numbers".
+        label_codes: The letter codes of the student's label head (decision_label_codes), or None for the
+            tokenizer's. Defaults to None.
+        label_token_ids: The token ids of label_codes (decision_label_token_ids), which the tokenizer the prompts
+            are read with must encode the codes as, or None to skip that check. These ids hold only for the
+            tokenizer of the model that saved them, so the prompt of a causal LM teacher, whose tokenizer may
+            differ, gets none. Defaults to None.
     """
 
-    def __init__(self, prompt_format: str, force_bos: bool = False, option_labels: str = "numbers"):
+    def __init__(
+        self,
+        prompt_format: str,
+        force_bos: bool = False,
+        option_labels: str = "numbers",
+        label_codes: Optional[Sequence[str]] = None,
+        label_token_ids: Optional[Sequence[int]] = None,
+    ):
         self.prompt_format = get_prompt_format(prompt_format)
         self.force_bos = force_bos
         self.option_labels = option_labels
+        self.label_codes = label_codes
+        self.label_token_ids = label_token_ids
         if option_labels not in OPTION_LABELS:
             raise ValueError(f"Unknown option_labels '{option_labels}'. Supported values: {list(OPTION_LABELS)}")
         self._labels: Dict[int, OptionLabels] = {}  # by tokenizer, as letter codes depend on it
 
     @classmethod
     def from_data_args(cls, data_args: "DataArguments") -> "DecisionTeacherPrompt":
-        return cls(data_args.decision_prompt_format, data_args.decision_force_bos, data_args.decision_option_labels)
+        return cls(
+            data_args.decision_prompt_format,
+            data_args.decision_force_bos,
+            data_args.decision_option_labels,
+            label_codes=data_args.decision_label_codes,
+        )
 
     def labels(self, tokenizer: "PreTrainedTokenizer", num_options: int) -> List[str]:
         """The labels of a question's num_options options, in the order the prompt shows them."""
         if id(tokenizer) not in self._labels:
-            self._labels[id(tokenizer)] = OptionLabels(self.option_labels, tokenizer)
+            self._labels[id(tokenizer)] = OptionLabels(
+                self.option_labels, tokenizer, codes=self.label_codes, token_ids=self.label_token_ids
+            )
         return self._labels[id(tokenizer)](num_options)
 
     def render(self, tokenizer: "PreTrainedTokenizer", row: Dict[str, Any]) -> RenderedPrompt:
@@ -487,7 +509,13 @@ class DecisionModelTeacher:
                 f"{model_name_or_path} has a {self.model.config.decision_head_type} head, which reads options labeled "
                 f"with {head_labels}, so it cannot be asked with option_labels={option_labels!r}."
             )
-        self.prompt = DecisionTeacherPrompt(prompt_format, force_bos, option_labels)
+        # A label head that saves its letter codes reads options labeled with them, and its tokenizer must encode
+        # them as the token ids it saved, which is checked here rather than at the first row
+        label_codes = getattr(self.model.config, "decision_label_codes", None)
+        label_token_ids = getattr(self.model.config, "decision_label_token_ids", None)
+        self.prompt = DecisionTeacherPrompt(prompt_format, force_bos, option_labels, label_codes, label_token_ids)
+        if label_codes is not None:
+            self.prompt.labels(self.tokenizer, 2)
         self.max_len = max_len
         self.pad_token_id = self.tokenizer.pad_token_id if self.tokenizer.pad_token_id is not None else 0
         self.graphs = None

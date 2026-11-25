@@ -21,7 +21,9 @@ encoded on its own, so a causal LM can answer any question with the next token a
 marker, which the label heads of decision models read (see model/hybrid_zoo/models/decision/). That
 token is exactly the model's own for tokenizers that add no space marker before a word, such as
 Qwen's, while a tokenizer that encodes "A" alone as "▁A" may predict another token after the marker.
-Numbers from 10 on are two tokens for most tokenizers.
+Numbers from 10 on are two tokens for most tokenizers. A decision model can also save its own list of codes
+(decision_label_codes), e.g., the 255 codes of a converted Strands Decider v2 model, and its prompts then use
+that list instead of the tokenizer's (see OptionLabels).
 
 Training and inference must use the same format, so both go through this module.
 """
@@ -43,6 +45,16 @@ NOUL_OPTION_NAMES = ("false", "true")
 
 # How each option's line is labeled (decision_option_labels)
 OPTION_LABELS = ("numbers", "letters")
+
+# The ids in Gemma 4's tokenizer of the control tokens that its prompts use (see check_gemma4_control_tokens)
+GEMMA4_CONTROL_TOKEN_IDS = {
+    "<bos>": 2,
+    "<|turn>": 105,
+    "<turn|>": 106,
+    "<|image>": 255999,
+    "<|image|>": 258880,
+    "<image|>": 258882,
+}
 
 
 @dataclass(frozen=True)
@@ -99,23 +111,94 @@ def letter_codes(tokenizer: "PreTrainedTokenizer") -> List[str]:
     return codes + [a + b for a in letters for b in letters if single_token_id(tokenizer, a + b) is not None]
 
 
+def check_code_token_ids(tokenizer: "PreTrainedTokenizer", codes: Sequence[str], token_ids: Sequence[int]) -> None:
+    """
+    Checks that a tokenizer encodes each of a model's label codes, on its own, as exactly the single token whose id
+    the model saved (decision_label_token_ids). A label head's rows belong to those tokens, so a tokenizer that
+    gives other ids is not the one the model was made with, and its prompts would give wrong answers with no error.
+
+    Args:
+        tokenizer: The tokenizer the prompts are read with.
+        codes: The label codes, in row order (decision_label_codes).
+        token_ids: The token id of each code (decision_label_token_ids).
+    """
+    if len(codes) != len(token_ids):
+        raise ValueError(f"Got {len(codes)} label codes but {len(token_ids)} token ids.")
+    encoded = tokenizer(list(codes), add_special_tokens=False, split_special_tokens=True)["input_ids"]
+    bad = {code: list(ids) for code, ids, token_id in zip(codes, encoded, token_ids) if list(ids) != [token_id]}
+    if bad:
+        raise ValueError(
+            f"The tokenizer encodes the label codes as {dict(list(bad.items())[:5])}, not as the single tokens whose "
+            "ids the model saved (decision_label_token_ids), so it is not the tokenizer the model was made with."
+        )
+
+
+def check_gemma4_control_tokens(
+    tokenizer: "PreTrainedTokenizer", control_token_ids: Optional[Dict[str, int]] = None
+) -> None:
+    """
+    Checks that a tokenizer gives the control-token ids that Gemma 4's prompts depend on, as Strands Decider checks
+    its tokenizer at load. The sizes of Gemma 4 ship slightly different tokenizers, and a wrong one would feed the
+    model wrong ids and give wrong answers with no error. The check is that the control tokens have their ids and
+    that every added token is a special one (request text could match a plain added token even with the special
+    tokens split).
+
+    Args:
+        tokenizer: The tokenizer.
+        control_token_ids: The id of each control token. Defaults to GEMMA4_CONTROL_TOKEN_IDS.
+    """
+    control_token_ids = GEMMA4_CONTROL_TOKEN_IDS if control_token_ids is None else control_token_ids
+    wrong = {
+        token: tokenizer.convert_tokens_to_ids(token)
+        for token, token_id in control_token_ids.items()
+        if tokenizer.convert_tokens_to_ids(token) != token_id
+    }
+    if wrong:
+        raise ValueError(f"The tokenizer's control tokens are not Gemma 4's, as it has the ids {wrong}.")
+    plain = [token.content for token in tokenizer.added_tokens_decoder.values() if not token.special]
+    if plain:
+        raise ValueError(f"The tokenizer has added tokens that request text could match, e.g., {plain[:5]}.")
+
+
 class OptionLabels:
     """
     The labels of a question's options in the order the prompt shows them (decision_option_labels), which are
-    their numbers (1, 2, ...) or the tokenizer's letter codes (see letter_codes).
+    their numbers (1, 2, ...) or letter codes. The letter codes are the model's own list when it saves one
+    (decision_label_codes, as its label head has one row per code, in that order), and otherwise the tokenizer's
+    (see letter_codes). When the model also saves the codes' token ids, the tokenizer must encode each code as
+    exactly its saved token (see check_code_token_ids).
 
     Args:
         name: One of OPTION_LABELS.
-        tokenizer: The tokenizer the prompts are read with. Needed for letters.
+        tokenizer: The tokenizer the prompts are read with. Needed for letters, unless codes are given without
+            token ids.
+        codes: The model's letter codes, or None for the tokenizer's. Defaults to None.
+        token_ids: The token id of each of the model's codes (decision_label_token_ids), or None to skip the check.
+            Defaults to None.
     """
 
-    def __init__(self, name: str, tokenizer: Optional["PreTrainedTokenizer"] = None):
+    def __init__(
+        self,
+        name: str,
+        tokenizer: Optional["PreTrainedTokenizer"] = None,
+        codes: Optional[Sequence[str]] = None,
+        token_ids: Optional[Sequence[int]] = None,
+    ):
         if name not in OPTION_LABELS:
             raise ValueError(f"Unknown decision_option_labels '{name}'. Supported values: {list(OPTION_LABELS)}")
-        if name == "letters" and tokenizer is None:
+        if codes is not None and name != "letters":
+            raise ValueError(f"The model's label codes are letters, so they cannot label options with {name}.")
+        if token_ids is not None and codes is None:
+            raise ValueError("Token ids of label codes need the codes.")
+        if tokenizer is None and (token_ids is not None or (name == "letters" and codes is None)):
             raise ValueError("Letter labels depend on the tokenizer, so OptionLabels needs one.")
         self.name = name
-        self.codes = letter_codes(tokenizer) if name == "letters" else None
+        if codes is not None:
+            if token_ids is not None:
+                check_code_token_ids(tokenizer, codes, token_ids)
+            self.codes = list(codes)
+        else:
+            self.codes = letter_codes(tokenizer) if name == "letters" else None
 
     def __call__(self, num_options: int) -> List[str]:
         """The labels of num_options options."""

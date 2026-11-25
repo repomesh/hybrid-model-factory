@@ -231,6 +231,12 @@ def _parse_train_args(args: dict[str, Any] | list[str] | None = None) -> _TRAIN_
     # template rather than parsing one from the tokenizer's chat template
     if finetuning_args.stage == "decision" and data_args.template is None:
         data_args.template = "empty"
+    # Prompts label the options with the codes of the model's label head when it saves them
+    if finetuning_args.stage == "decision":
+        from ..eval.decision.predictor import head_label_codes, head_label_token_ids
+
+        data_args.decision_label_codes = head_label_codes(model_args.model_name_or_path)
+        data_args.decision_label_token_ids = head_label_token_ids(model_args.model_name_or_path)
 
     return model_args, data_args, training_args, finetuning_args, generating_args
 

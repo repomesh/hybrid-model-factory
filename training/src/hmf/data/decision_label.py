@@ -233,7 +233,12 @@ def label_shard(
                 f"tokenizer the data was tokenized with ({model_args.model_name_or_path})."
             )
         # The options' labels as the prompts show them (1, 2, ... or A, B, ...), in the order they show them
-        option_labels = OptionLabels(data_args.decision_option_labels, data_tokenizer)
+        option_labels = OptionLabels(
+            data_args.decision_option_labels,
+            data_tokenizer,
+            codes=data_args.decision_label_codes,
+            token_ids=data_args.decision_label_token_ids,
+        )
         refs = anchor(
             [
                 ScoringQuery(ids, answer_idx, option_labels(n))
