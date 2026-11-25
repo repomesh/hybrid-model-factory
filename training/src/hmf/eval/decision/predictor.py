@@ -110,6 +110,15 @@ def head_label_token_ids(model_name_or_path: str) -> Optional[List[int]]:
     return _head_setting(model_name_or_path, "decision_label_token_ids")
 
 
+def saved_prompt_settings(model_name_or_path: str, adapter_name_or_path: Optional[str] = None) -> Dict[str, Any]:
+    """The settings in a trained model's decision_prompt.json, or an empty dict if it has no such file."""
+    path = prompt_path(model_name_or_path, adapter_name_or_path)
+    if not os.path.isfile(path):
+        return {}
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
 def resolve_prompt_settings(
     model_name_or_path: str, adapter_name_or_path: Optional[str], **given: Any
 ) -> Dict[str, Any]:
@@ -124,10 +133,7 @@ def resolve_prompt_settings(
         given: prompt_format, force_bos, max_len, and option_labels, each a value or "auto".
     """
     path = prompt_path(model_name_or_path, adapter_name_or_path)
-    saved = {}
-    if os.path.isfile(path):
-        with open(path, encoding="utf-8") as f:
-            saved = json.load(f)
+    saved = saved_prompt_settings(model_name_or_path, adapter_name_or_path)
     defaults = dict(DEFAULT_PROMPT, option_labels=head_option_labels(model_name_or_path) or "numbers")
     settings = {}
     for key, value in given.items():
@@ -206,6 +212,8 @@ class DecisionPredictor:
             option_labels=option_labels,
         )
         self.max_len = self.prompt_settings["max_len"]
+        # What a server does with prompts longer than max_len, if the model's decision_prompt.json says (TOO_LONG)
+        self.too_long = saved_prompt_settings(model_name_or_path, adapter_name_or_path).get("too_long")
         logger.info_rank0(f"Prompt settings: {self.prompt_settings}.")
         self.model = DecisionModelTeacher(
             model_name_or_path,

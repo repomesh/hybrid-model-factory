@@ -18,6 +18,8 @@ The protocol. A request holds a state (text or JSON) and one or more named quest
     - choice: one of 2 to 255 named options; criteria maps each name to a description (or null).
     - score: a rating; criteria lists 2 to 10 levels, lowest first.
 
+A question without a type gets one from its criteria, as Strands Decider's servers infer it (see infer_type).
+
 The reply holds one answer per question (probabilities rounded to 4 decimals):
 
     {"model": "...", "answers": {"decision": {...}}, "usage": {"input_tokens": n, "output_tokens": n},
@@ -39,13 +41,17 @@ Each question is rendered with the model's prompt format, its options in the ord
 them, and answered at the model's calibrated temperatures (see calibrate.py), or at temperature 1
 with --raw. The questions of a request are answered in one forward pass.
 
-A prompt longer than the window (--max_len) is shortened, unless --strict_window is set. With the strands
-prompt format, it is shortened as Strands Decider's server shortens it: the question and its options keep all
-their tokens (up to 3/4 of the window), and the state is cut to fit, from its end. With the other formats, whose
-prompts do not start with the state block alone (question_first, read_twice, and strands_chat, which is Strands
-Decider v2's), the prompt is rendered again with the state cut from its end, at a token boundary, to the longest
-that fits, and the question and its options keep all their tokens. Without truncation, a prompt is tokenized
-exactly as in training.
+A prompt longer than the window (--max_len) is shortened, unless --too_long is refuse (the default of a model whose
+decision_prompt.json says so, as a converted Strands Decider v2 model's does) or --strict_window is set, and either of
+these refuses it with status 422, as Strands Decider v2's server does. With the strands prompt format, it is shortened
+as Strands Decider's server shortens it: the question and its options keep all their tokens (up to 3/4 of the window),
+and the state is cut to fit, from its end. With the other formats, whose prompts do not start with the state block
+alone (question_first, read_twice, and strands_chat, which is Strands Decider v2's), the prompt is rendered again with
+the state cut from its end, at a token boundary, to the longest that fits, and the question and its options keep all
+their tokens. Without truncation, a prompt is tokenized exactly as in training.
+
+The usage of a reply counts each prompt's tokens, except with a segmented prompt format (strands_chat), whose state
+part is the same for every question of a request and is counted once, as Strands Decider v2 counts it.
 """
 
 import ipaddress
@@ -55,7 +61,7 @@ import time
 from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 
 import torch
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, BeforeValidator, Field, field_validator
 from typing_extensions import Annotated
 
 from ...data.data_utils import flatten_decision_row
@@ -71,7 +77,7 @@ from ...data.decision_prompt import (
 )
 from ...extras import logging
 from .metrics import DEFAULT_ORDINAL_SMOOTHING, apply_temperature, choice_confidence, score_confidence
-from .predictor import AUTO, DecisionPredictor
+from .predictor import AUTO, TOO_LONG, DecisionPredictor
 
 
 logger = logging.get_logger(__name__)
@@ -129,7 +135,29 @@ class ScoreQuestion(BaseModel):
         return criteria
 
 
-Question = Annotated[Union[NoulQuestion, ChoiceQuestion, ScoreQuestion], Field(discriminator="type")]
+def infer_type(question: Any) -> Any:
+    """
+    A question with its type, which, when the request leaves it out, comes from its criteria, as Strands Decider
+    v2's request schema infers it (_with_type in src/strands_decider/core/request.py): noul when the criteria are
+    absent or name only false and true, choice for any other object, and score for a list.
+    """
+    if not isinstance(question, dict) or "type" in question:
+        return question
+    criteria = question.get("criteria")
+    if criteria is None or (isinstance(criteria, dict) and set(criteria) <= set(NOUL_OPTION_NAMES)):
+        kind = "noul"
+    elif isinstance(criteria, dict):
+        kind = "choice"
+    elif isinstance(criteria, list):
+        kind = "score"
+    else:
+        raise ValueError("cannot tell the question's type from its criteria; give `type`")
+    return {**question, "type": kind}
+
+
+Question = Annotated[
+    Union[NoulQuestion, ChoiceQuestion, ScoreQuestion], Field(discriminator="type"), BeforeValidator(infer_type)
+]
 
 
 class DecisionRequest(BaseModel):
@@ -171,11 +199,13 @@ class DecisionServer:
     Args:
         predictor: The model (see predictor.py), with its calibration unless raw.
         raw: Whether to answer at temperature 1, ignoring the calibration and its gate. Defaults to False.
-        strict_window: Whether to refuse prompts longer than the window rather than cut their state.
-            Defaults to False.
+        strict_window: Whether to refuse prompts longer than the window rather than cut their state, which is
+            too_long "refuse". Defaults to False.
         model_name: The name replies give as their model. Defaults to the adapter's folder name, else
             the model's.
         max_len: The context window, in tokens. Defaults to the predictor's.
+        too_long: What to do with a prompt longer than the window, "shorten" its state or "refuse" it (TOO_LONG).
+            Defaults to None, which is the model's decision_prompt.json's, else "shorten".
     """
 
     def __init__(
@@ -185,10 +215,18 @@ class DecisionServer:
         strict_window: bool = False,
         model_name: Optional[str] = None,
         max_len: Optional[int] = None,
+        too_long: Optional[str] = None,
     ):
         self.predictor = predictor
         self.raw = raw
-        self.strict_window = strict_window
+        if too_long is None:
+            too_long = "refuse" if strict_window else getattr(predictor, "too_long", None) or "shorten"
+        if too_long not in TOO_LONG:
+            raise ValueError(f"too_long must be one of {TOO_LONG}, got {too_long!r}.")
+        if strict_window and too_long != "refuse":
+            raise ValueError("strict_window refuses long prompts, so it cannot go with too_long='shorten'.")
+        self.too_long = too_long
+        self.strict_window = too_long == "refuse"
         self.tokenizer = predictor.model.tokenizer
         self.prompt = predictor.model.prompt  # the prompt format, force_bos, and option labels, as in training
         self.max_len = max_len or predictor.max_len
@@ -218,6 +256,9 @@ class DecisionServer:
                 key: self.gate.get(key) for key in ("rule", "target", "params", "take_options", "thresholds")
             },
             "strict_window": self.strict_window,
+            "too_long": self.too_long,
+            # The model reads text only, so requests with images are refused
+            "inputs": ["text"],
             "device": self.predictor.device,
         }
 
@@ -228,18 +269,35 @@ class DecisionServer:
         return self.prompt.render(self.tokenizer, flat), flat
 
     def _encode(
-        self, rendered: List[Union[RenderedPrompt, SegmentedPrompt]], rows: List[Dict[str, Any]]
+        self,
+        rendered: List[Union[RenderedPrompt, SegmentedPrompt]],
+        rows: List[Dict[str, Any]],
+        names: Optional[List[str]] = None,
     ) -> List[EncodedPrompt]:
         """The questions' prompts as model inputs, shortened to the window if they do not fit."""
         encoded = [encode_prompt(self.tokenizer, r, force_bos=self.prompt.force_bos) for r in rendered]
         if self.max_len is None or all(len(e.input_ids) <= self.max_len for e in encoded):
             return encoded  # tokenized exactly as in training
         if self.strict_window:
-            longest = max(len(e.input_ids) for e in encoded)
-            raise WindowError(f"prompt of {longest} tokens exceeds the context window of {self.max_len} tokens")
+            raise WindowError(self._too_long_reason(encoded, names))
         if self.prompt.prompt_format.STATE_FIRST:
             return self._truncate(rendered, [row["state"] for row in rows])
         return [self._shorten_state(row) for row in rows]
+
+    def _too_long_reason(self, encoded: List[EncodedPrompt], names: Optional[List[str]]) -> str:
+        """
+        Why a request is refused, which names the first question whose prompt is too long. A segmented prompt's
+        reason is Strands Decider v2's, with the tokens of its state and question parts.
+        """
+        i = next(i for i, e in enumerate(encoded) if len(e.input_ids) > self.max_len)
+        length, prefix_end = len(encoded[i].input_ids), encoded[i].prefix_end
+        if prefix_end is None:
+            return f"prompt of {length} tokens exceeds the context window of {self.max_len} tokens"
+        name = names[i] if names is not None else str(i)
+        return (
+            f"question {name!r}: prompt of {length} tokens ({prefix_end} state + {length - prefix_end} question) "
+            f"exceeds the limit of {self.max_len} tokens"
+        )
 
     def _shorten_state(self, row: Dict[str, Any]) -> EncodedPrompt:
         """
@@ -312,7 +370,7 @@ class DecisionServer:
         names = list(request.questions)
         questions = [request.questions[name] for name in names]
         rendered, rows = zip(*(self._render(question_row(request.state, q)) for q in questions))
-        encoded = self._encode(list(rendered), list(rows))
+        encoded = self._encode(list(rendered), list(rows), names)
 
         all_log_probs = self._log_probs(encoded)
         answers = {}
@@ -326,7 +384,7 @@ class DecisionServer:
         return {
             "model": self.model_name,
             "answers": answers,
-            "usage": {"input_tokens": sum(len(e.input_ids) for e in encoded), "output_tokens": len(names)},
+            "usage": {"input_tokens": input_tokens(encoded), "output_tokens": len(names)},
         }
 
     def _log_probs(self, encoded: List[EncodedPrompt]) -> List[List[float]]:
@@ -390,6 +448,17 @@ class DecisionServer:
         }
 
 
+def input_tokens(encoded: List[EncodedPrompt]) -> int:
+    """
+    The tokens a request's prompts read, which are all their tokens, except that segmented prompts count each
+    distinct state part once, as Strands Decider v2 counts the state that its questions share.
+    """
+    if any(e.prefix_end is None for e in encoded):
+        return sum(len(e.input_ids) for e in encoded)
+    states = {tuple(e.input_ids[: e.prefix_end]) for e in encoded}
+    return sum(len(state) for state in states) + sum(len(e.input_ids) - e.prefix_end for e in encoded)
+
+
 # The HTTP server
 
 
@@ -435,6 +504,7 @@ def serve(
     raw: bool = False,
     calibration: Optional[str] = "auto",
     strict_window: bool = False,
+    too_long: str = AUTO,
     max_len: Union[int, str] = AUTO,
     prompt_format: str = AUTO,
     force_bos: Union[bool, str] = AUTO,
@@ -460,6 +530,9 @@ def serve(
         strict_window: Whether to refuse (status 422) a prompt longer than max_len, instead of cutting
             its state to fit. Benchmarks that forbid shortening their prompts need it. Defaults to
             False.
+        too_long: What to do with a prompt longer than max_len, "shorten" its state or "refuse" it with status
+            422. Defaults to "auto", the model's decision_prompt.json (too_long, which a converted Strands Decider
+            v2 model sets to refuse), else "shorten".
         max_len: The context window, in tokens, which is the longest prompt answered. Defaults to
             "auto", the model's decision_prompt.json (see predictor.py), else 4096.
         prompt_format: The prompt format of training (decision_prompt_format). Defaults to "auto",
@@ -493,7 +566,10 @@ def serve(
         longest = min(predictor.max_len or graphs.max_length, graphs.max_length)
         graphs.warm_up(range(graphs.length_multiple, longest + graphs.length_multiple, graphs.length_multiple))
         logger.info_rank0(f"Recorded {len(graphs.graphs)} CUDA graphs in {time.perf_counter() - started:.0f} s.")
-    server = DecisionServer(predictor, raw=raw, strict_window=strict_window, model_name=model_name)
+    server = DecisionServer(
+        predictor, raw=raw, strict_window=strict_window, model_name=model_name,
+        too_long=None if too_long == AUTO else too_long,
+    )
     logger.info_rank0(f"Serving {server.model_name} on http://{host}:{port} (POST /v1/systemone, GET /health).")
     uvicorn.run(create_app(server), host=host, port=port, workers=1)
 
