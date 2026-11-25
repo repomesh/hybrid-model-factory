@@ -435,6 +435,13 @@ class DecisionDataCollator:
             batch[probs_key] = probs
             batch[has_key] = torch.tensor([bool(feature[has_key]) for feature in features], dtype=torch.bool)
 
+        # The length of each prompt's state part, which rows tokenized in a segmented prompt format (strands_chat) have
+        # and decision_attention: prefix_bidir reads
+        if "prefix_end" in features[0]:
+            if not all("prefix_end" in feature for feature in features):
+                raise ValueError("Some rows of the batch have prefix_end and some do not.")
+            batch["prefix_end"] = torch.tensor([feature["prefix_end"] for feature in features], dtype=torch.long)
+
         # With sequence parallelism, which evaluation rows the metrics count (see DecisionTrainer)
         if SP_COUNTED_COLUMN in features[0]:
             batch[SP_COUNTED_COLUMN] = torch.tensor(

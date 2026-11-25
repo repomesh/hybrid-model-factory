@@ -47,6 +47,14 @@ logger = logging.get_logger(__name__)
 
 # Inputs of DecisionModel.forward; the other collated columns are targets
 MODEL_INPUTS = ("input_ids", "attention_mask", "opt_idx", "answer_idx")
+# Inputs of DecisionModel.forward that only some batches have, which are passed when they do
+OPTIONAL_MODEL_INPUTS = ("prefix_end",)
+
+
+def model_inputs(inputs: Dict[str, Any]) -> Dict[str, Any]:
+    """The inputs of DecisionModel.forward in a collated batch, which are MODEL_INPUTS and the optional ones it has."""
+    names = MODEL_INPUTS + tuple(name for name in OPTIONAL_MODEL_INPUTS if name in inputs)
+    return {name: inputs[name] for name in names}
 
 # The optimizer's state, saved in a run's output_dir (decision_save_optimizer) for a later run to resume from
 OPTIMIZER_STATE_FILE = "decision_optimizer.pt"
@@ -502,7 +510,7 @@ class DecisionTrainer(SaveShardMixin, Trainer):
         self._sp_backbone_checked = True
         check_sequence_parallel_backbone(
             model,
-            lambda: model(**{name: inputs[name] for name in MODEL_INPUTS}),
+            lambda: model(**model_inputs(inputs)),
             mode="zigzag-ring",  # the only mode decision models support (see workflow._check_arguments)
             conversion_steps=DECISION_CONVERSION_STEPS,
         )
@@ -574,7 +582,7 @@ class DecisionTrainer(SaveShardMixin, Trainer):
     def _loss(self, model, inputs: Dict[str, Any]) -> Tuple[torch.Tensor, Any]:
         """The loss (see decision_loss), and the model outputs."""
         self._set_checkpointing(model, inputs)
-        outputs = model(**{name: inputs[name] for name in MODEL_INPUTS})
+        outputs = model(**model_inputs(inputs))
         loss, parts = decision_loss(
             outputs.log_probs,
             inputs,

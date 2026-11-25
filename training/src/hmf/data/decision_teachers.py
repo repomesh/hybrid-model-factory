@@ -517,6 +517,7 @@ class DecisionModelTeacher:
         self.prompt = DecisionTeacherPrompt(prompt_format, force_bos, option_labels, label_codes, label_token_ids)
         if label_codes is not None:
             self.prompt.labels(self.tokenizer, 2)
+        check_prefix_bidir_prompt(getattr(self.model.config, "decision_attention", None), prompt_format)
         self.max_len = max_len
         self.pad_token_id = self.tokenizer.pad_token_id if self.tokenizer.pad_token_id is not None else 0
         self.graphs = None
@@ -569,16 +570,40 @@ class DecisionModelTeacher:
             for j, b in enumerate(batch):
                 opt_idx[j, : len(encoded[b].opt_idx)] = torch.tensor(encoded[b].opt_idx)
             answer_idx = torch.tensor([encoded[b].answer_idx for b in batch])
+            prefix_end = batch_prefix_end([encoded[b] for b in batch])
 
             out = self.model(
                 input_ids=input_ids.to(self.device),
                 attention_mask=attention_mask.to(self.device),
                 opt_idx=opt_idx.to(self.device),
                 answer_idx=answer_idx.to(self.device),
+                **({} if prefix_end is None else {"prefix_end": prefix_end.to(self.device)}),
             )
             for j, b in enumerate(batch):
                 results[keep[b]] = out.log_probs[j, : len(encoded[b].opt_idx)].float().tolist()
         return results
+
+
+def check_prefix_bidir_prompt(decision_attention: Optional[str], prompt_format: str) -> None:
+    """
+    Refuses to ask a decision model with prefix_bidir attention (its decision_attention) with prompts that have no
+    state part to split at, as only segmented prompt formats (strands_chat) give each prompt's prefix_end. A model
+    with other attention reads segmented prompts as any others, as Strands Decider's causal models read strands_chat.
+    """
+    if decision_attention == "prefix_bidir" and not get_prompt_format(prompt_format).SEGMENTED:
+        raise ValueError(
+            f"A decision model with decision_attention: prefix_bidir reads prompts in two parts, so it needs the "
+            f"strands_chat prompt format, not {prompt_format}."
+        )
+
+
+def batch_prefix_end(encoded: Sequence["EncodedPrompt"]) -> Optional[torch.Tensor]:
+    """The prefix_end of each encoded prompt of a batch, as a tensor, or None if the prompts have none."""
+    if all(e.prefix_end is None for e in encoded):
+        return None
+    if any(e.prefix_end is None for e in encoded):
+        raise ValueError("Some prompts of the batch have prefix_end and some do not.")
+    return torch.tensor([e.prefix_end for e in encoded], dtype=torch.long)
 
 
 def is_decision_model(model_name_or_path: str) -> bool:

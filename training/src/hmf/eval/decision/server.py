@@ -59,6 +59,7 @@ from pydantic import BaseModel, Field, field_validator
 from typing_extensions import Annotated
 
 from ...data.data_utils import flatten_decision_row
+from ...data.decision_teachers import batch_prefix_end
 from ...data.decision_prompt import (
     NOUL_OPTION_NAMES,
     EncodedPrompt,
@@ -349,11 +350,13 @@ class DecisionServer:
             attention_mask[i, : len(e.input_ids)] = 1
             opt_idx[i, : len(e.opt_idx)] = torch.tensor(e.opt_idx)
         device = self.predictor.device
+        prefix_end = batch_prefix_end(encoded)
         out = self.predictor.model.model(
             input_ids=input_ids.to(device),
             attention_mask=attention_mask.to(device),
             opt_idx=opt_idx.to(device),
             answer_idx=torch.tensor([e.answer_idx for e in encoded]).to(device),
+            **({} if prefix_end is None else {"prefix_end": prefix_end.to(device)}),
         )
         return [out.log_probs[i, : len(e.opt_idx)].float().tolist() for i, e in enumerate(encoded)]
 

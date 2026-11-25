@@ -14,7 +14,7 @@ sequence parallel group (see DecisionModel and DecisionTrainer).
 """
 
 import math
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional
 
 from ...data import DecisionDataCollator, get_dataset, get_template_and_fix_tokenizer
 from ...extras import logging
@@ -49,6 +49,34 @@ def _check_option_labels(model_args: "ModelArguments", data_args: "DataArguments
             f"{model_args.model_name_or_path} has a label head, which reads options labeled with {head_labels}, "
             f"so set decision_option_labels: {head_labels}."
         )
+
+
+def _check_prefix_bidir_format(model_args: "ModelArguments", data_args: "DataArguments") -> None:
+    """
+    Refuses, before the data is tokenized, to train a model with prefix_bidir attention on prompts of a format
+    that gives no prefix_end (see check_prefix_bidir_prompt).
+    """
+    from ...data.decision_teachers import check_prefix_bidir_prompt
+    from ...eval.decision.predictor import head_attention
+
+    check_prefix_bidir_prompt(head_attention(model_args.model_name_or_path), data_args.decision_prompt_format)
+
+
+def _check_prefix_end(model, dataset_module: Dict[str, Any]) -> None:
+    """
+    Refuses to train or evaluate a model with prefix_bidir attention on tokenized data without a prefix_end column,
+    e.g., data tokenized to tokenized_path in a prompt format other than strands_chat.
+    """
+    if getattr(model.config, "decision_attention", None) != "prefix_bidir":
+        return
+    for key in ("train_dataset", "eval_dataset"):
+        datasets = dataset_module.get(key)
+        for name, dataset in (datasets.items() if isinstance(datasets, dict) else [(key, datasets)]):
+            if dataset is not None and "prefix_end" not in dataset.column_names:
+                raise ValueError(
+                    f"The model has decision_attention: prefix_bidir, which needs each prompt's prefix_end, and the "
+                    f"tokenized {name} has none. Tokenize the data with decision_prompt_format: strands_chat."
+                )
 
 
 def _check_arguments(
@@ -203,6 +231,7 @@ def run_decision(
 ):
     _check_arguments(model_args, data_args, training_args, finetuning_args)
     _check_option_labels(model_args, data_args)
+    _check_prefix_bidir_format(model_args, data_args)
 
     tokenizer_module = load_tokenizer(model_args)
     tokenizer = tokenizer_module["tokenizer"]
@@ -211,6 +240,7 @@ def run_decision(
     _check_label_set(dataset_module.get("train_dataset"), data_args, finetuning_args)
     model = load_model(tokenizer, model_args, finetuning_args, training_args.do_train)
     mark_zero3_leaf_modules(model)  # before the Trainer starts DeepSpeed
+    _check_prefix_end(model, dataset_module)
     if getattr(model.config, "model_type", None) != "hmf_decision":
         raise ValueError(
             f"{model_args.model_name_or_path} is not a decision model (model_type "

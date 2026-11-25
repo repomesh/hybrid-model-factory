@@ -82,6 +82,11 @@ def head_label_codes(model_name_or_path: str) -> Optional[List[str]]:
     return _head_setting(model_name_or_path, "decision_label_codes")
 
 
+def head_attention(model_name_or_path: str) -> Optional[str]:
+    """How a decision model's backbone attends over the prompt (decision_attention), or None if it does not say."""
+    return _head_setting(model_name_or_path, "decision_attention")
+
+
 def head_label_token_ids(model_name_or_path: str) -> Optional[List[int]]:
     """The token ids of a decision model's label codes, in row order, or None if it saves none."""
     return _head_setting(model_name_or_path, "decision_label_token_ids")
