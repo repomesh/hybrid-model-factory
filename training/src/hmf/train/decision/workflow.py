@@ -79,6 +79,18 @@ def _check_prefix_end(model, dataset_module: Dict[str, Any]) -> None:
                 )
 
 
+def _base_prompt_settings(model_args: "ModelArguments") -> Dict[str, Any]:
+    """
+    The prompt settings saved with the model that training starts from, which are those of the last adapter it
+    continues, if that adapter has them, else those of the model's own folder (see saved_prompt_settings).
+    """
+    from ...eval.decision.predictor import saved_prompt_settings
+
+    adapters = model_args.adapter_name_or_path or []
+    settings = saved_prompt_settings(model_args.model_name_or_path, adapters[-1]) if adapters else {}
+    return settings or saved_prompt_settings(model_args.model_name_or_path)
+
+
 def _check_arguments(
     model_args: "ModelArguments",
     data_args: "DataArguments",
@@ -283,14 +295,24 @@ def run_decision(
         train_result = trainer.train(resume_from_checkpoint=training_args.resume_from_checkpoint)
         trainer.save_model()
         if trainer.is_world_process_zero():
-            # Saves the prompt settings the model was trained with, which evaluation and serving then use by default
+            # Saves the prompt settings the model was trained with, which evaluation and serving then use by default.
+            # max_len is cutoff_len, the longest prompt trained on, and too_long (whether a server refuses longer
+            # prompts or shortens their state) is carried over from the model trained from, e.g., the refuse of a
+            # converted Strands Decider v2 model, so that the fine-tuned model is served as its base was.
             from ...eval.decision.predictor import save_prompt_settings
 
+            base = _base_prompt_settings(model_args)
             path = save_prompt_settings(
                 training_args.output_dir, data_args.decision_prompt_format, data_args.decision_force_bos,
-                data_args.cutoff_len, data_args.decision_option_labels,
+                data_args.cutoff_len, data_args.decision_option_labels, too_long=base.get("too_long"),
             )
             logger.info_rank0(f"Prompt settings saved to {path}.")
+            if isinstance(base.get("max_len"), int) and data_args.cutoff_len < base["max_len"]:
+                logger.info_rank0(
+                    f"The model trained from answered prompts of up to {base['max_len']} tokens, and the saved "
+                    f"max_len is cutoff_len, {data_args.cutoff_len}, the longest prompt trained on. Serve it with "
+                    f"--max_len {base['max_len']} to answer longer prompts."
+                )
         if finetuning_args.decision_save_optimizer:
             trainer.save_optimizer_state(training_args.output_dir)
         trainer.log_metrics("train", train_result.metrics)
