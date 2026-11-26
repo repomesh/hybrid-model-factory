@@ -211,6 +211,8 @@ def test_converted_files(v2_checkpoint, converted):
     calibration = json.loads((Path(converted) / CALIBRATION_FILE).read_text())
     assert calibration["temperature"] == TEMPERATURE and calibration["temperature_by_kind"] == {}
     assert calibration["ordinal_smoothing"] == 0.0 and calibration["method"] == "given"
+    # The source names the checkpoint by its folder's name, not by its local path
+    assert calibration["source"].endswith(f"checkpoint {v2_checkpoint.name}")
     prompt = json.loads((Path(converted) / PROMPT_FILE).read_text())
     assert prompt == {"prompt_format": "strands_chat", "force_bos": False, "max_len": MAX_LENGTH,
                       "option_labels": "letters", "too_long": "refuse"}
@@ -280,6 +282,61 @@ def test_converter_refuses_readout_of_wrong_shape(v2_checkpoint, tmp_path):
         _script("strands_v2_to_hmf_decision").convert(str(folder), str(tmp_path / "out"))
 
 
+def test_checkpoint_name_leaves_out_local_paths(tmp_path):
+    checkpoint_name = _script("strands_v2_to_hmf_decision").checkpoint_name
+    assert checkpoint_name("org/model-v2", "/cache/org/model-v2") == "org/model-v2"
+    cached = tmp_path / "models--org--model-v2" / "snapshots" / "abc123"
+    cached.mkdir(parents=True)
+    assert checkpoint_name(str(cached), str(cached)) == "org/model-v2"
+    folder = tmp_path / "model-v2"
+    folder.mkdir()
+    assert checkpoint_name(str(folder), str(folder)) == "model-v2"
+    (folder / "README.md").write_text("# model-v2\n\nLoad it with `from_pretrained(\"org/model-v2\")`.\n")
+    assert checkpoint_name(str(folder), str(folder)) == "org/model-v2"
+
+
 def test_converter_refuses_existing_output(v2_checkpoint, tmp_path):
     with pytest.raises(ValueError, match="already exists"):
         _script("strands_v2_to_hmf_decision").convert(str(v2_checkpoint), str(tmp_path))
+
+
+
+# Tests of the attention the converted model is loaded with
+
+
+def _backbone_attention(decision_model) -> str:
+    return decision_model.model.config._attn_implementation
+
+
+def _training_model(model_dir: str, tmp_path, **overrides):
+    """The converted model loaded for LoRA training, as the decision workflow loads it."""
+    from hmf.hparams.parser import _parse_train_args
+    from hmf.model import load_model, load_tokenizer
+
+    args = {
+        "model_name_or_path": model_dir, "stage": "decision", "do_train": True, "finetuning_type": "lora",
+        "lora_target": "q_proj", "lora_rank": 4, "decision_prompt_format": "strands_chat",
+        "decision_option_labels": "letters", "output_dir": str(tmp_path / "unused"), "report_to": "none",
+        **overrides,
+    }
+    model_args, _, _, finetuning_args, _ = _parse_train_args(args)
+    tokenizer = load_tokenizer(model_args)["tokenizer"]
+    return load_model(tokenizer, model_args, finetuning_args, is_trainable=True).get_base_model()
+
+
+def test_converted_model_loads_with_sdpa_and_takes_eager_when_asked(converted, tmp_path):
+    from hmf.data.decision_teachers import DecisionModelTeacher
+
+    # Loads with SDPA by default, whose batches the model pads to a multiple of 8 tokens
+    # (see PREFIX_BIDIR_LENGTH_MULTIPLE)
+    assert "decision_attn_implementation" not in json.loads((Path(converted) / "config.json").read_text())
+    predictor = DecisionPredictor(converted, device="cpu", dtype=torch.float32)
+    assert _backbone_attention(predictor.model.model) == "sdpa"
+    assert _backbone_attention(_training_model(converted, tmp_path)) == "sdpa"
+    # Asking for eager attention gives eager attention, with the same answers
+    teacher = DecisionModelTeacher(converted, "cpu", prompt_format="strands_chat", option_labels="letters",
+                                   dtype=torch.float32, attn_implementation="eager")
+    assert _backbone_attention(teacher.model) == "eager"
+    assert _backbone_attention(_training_model(converted, tmp_path, flash_attn="disabled")) == "eager"
+    for sdpa, eager in zip(predictor.log_probs(ROWS), teacher.log_probs(ROWS)):
+        torch.testing.assert_close(torch.tensor(sdpa), torch.tensor(eager), rtol=1e-4, atol=1e-4)

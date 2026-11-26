@@ -31,6 +31,7 @@ shortening them. Evaluation and serving use both files by default.
 
 import json
 import os
+import re
 import shutil
 from typing import Any, Dict, Optional
 
@@ -129,11 +130,32 @@ def _check_tokenizer(checkpoint_dir: str, config: Dict[str, Any]) -> None:
     check_code_token_ids(tokenizer, config["codes"], config["token_ids"])
 
 
+def checkpoint_name(checkpoint: str, checkpoint_dir: str) -> str:
+    """
+    Returns the checkpoint's name on the Hugging Face Hub, so that the files written do not record a local path. The
+    name is the checkpoint as given when it is a Hub id, else the name in a Hugging Face cache folder
+    (models--<org>--<name>), else <org>/<folder name> as the model card names it, else the folder's name.
+    """
+    if not os.path.isdir(checkpoint):
+        return checkpoint
+    for part in reversed(os.path.abspath(checkpoint_dir).split(os.sep)):
+        if part.startswith("models--"):
+            return part[len("models--"):].replace("--", "/", 1)
+    folder = os.path.basename(os.path.abspath(checkpoint_dir).rstrip(os.sep))
+    readme = os.path.join(checkpoint_dir, "README.md")
+    if os.path.isfile(readme):
+        with open(readme, encoding="utf-8") as f:
+            match = re.search(rf"\b([A-Za-z0-9][\w.-]*/{re.escape(folder)})\b", f.read())
+        if match:
+            return match.group(1)
+    return folder
+
+
 def _write_calibration(folder: str, config: Dict[str, Any], checkpoint: str) -> str:
     """
     Writes the checkpoint's temperature as decision_calibration.json in folder, for every kind, with an ordinal
     smoothing of 0, since Strands Decider v2 computes a score's confidence without one (a server otherwise
-    assumes 0.1). Returns the file written.
+    assumes 0.1), and with the checkpoint's name (see checkpoint_name) as its source. Returns the file written.
     """
     from hmf.eval.decision.predictor import CALIBRATION_FILE
 
@@ -194,7 +216,7 @@ def convert(checkpoint: str, output_dir: str, revision: Optional[str] = None, dt
     )
     # Copies the checkpoint's own tokenizer.json byte for byte, so that prompts are tokenized as Strands Decider does
     shutil.copyfile(os.path.join(checkpoint_dir, "tokenizer.json"), os.path.join(output_dir, "tokenizer.json"))
-    calibration = _write_calibration(output_dir, config, checkpoint)
+    calibration = _write_calibration(output_dir, config, checkpoint_name(checkpoint, checkpoint_dir))
     max_len = config["max_length_validated"]
     prompt = save_prompt_settings(output_dir, "strands_chat", False, max_len, "letters", too_long="refuse")
 

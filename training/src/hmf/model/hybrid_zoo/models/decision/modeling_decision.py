@@ -26,7 +26,8 @@ mixers do not all accept one (e.g. GKA refuses a padding mask in eval mode).
 
 With decision_attention: prefix_bidir, Strands Decider v2's attention, the backbone is given each prompt's prefix_end,
 the length of its state part, and runs under the mask of prefix_bidir_mask on all its attention layers, sliding-window
-layers included, without their window.
+layers included, without their window. Its batches are padded to a multiple of PREFIX_BIDIR_LENGTH_MULTIPLE tokens,
+which CUDA's SDPA kernels need to compute this attention right on Gemma 4 E2B.
 
 Given each prompt's length (seq_lens), a stock backbone with flash attention runs without a mask at all.
 Its attention layers get each prompt's boundaries instead (see varlen_kwargs), computed from the lengths
@@ -71,6 +72,12 @@ MASK_VALUE = -1e4
 
 # The arguments that give transformers' flash attention the prompts' boundaries (see varlen_kwargs)
 VARLEN_KWARGS = ("cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k")
+
+# The multiple that the sequence length of every prefix_bidir batch is padded up to, with the padding masked. On
+# Gemma 4 E2B (one key/value head, head dims 256 and 512), torch's CUDA SDPA kernels gave wrong attention under the
+# prefix_bidir mask for some prompts whose length is not a multiple of 8 (measured with transformers 5.24 and torch
+# 2.12 against Strands Decider v2's golden vectors), and padding to a multiple of 8 made every answer right
+PREFIX_BIDIR_LENGTH_MULTIPLE = 8
 
 # The package of HMF's hybrid models (hmf.model.hybrid_zoo)
 HYBRID_ZOO_PACKAGE = __name__.split(".models.decision.")[0]
@@ -651,7 +658,9 @@ class DecisionModel(PreTrainedModel):
         Runs the backbone with Strands Decider v2's prefix_bidir attention (decision_attention), with the masks of
         prefix_bidir_layer_masks. The backbone is given the token ids rather than their embeddings, since Gemma 4
         E2B's and E4B's per-layer inputs would otherwise be found by comparing every embedding with the whole
-        embedding table, which runs out of memory on long prompts.
+        embedding table, which runs out of memory on long prompts. The batch is right-padded to a multiple of
+        PREFIX_BIDIR_LENGTH_MULTIPLE tokens, with the padding masked, and the hidden states of the padding are
+        dropped afterwards, so that the positions the head reads, and their values, are those of the batch as given.
 
         Args:
             input_ids: Token ids of shape [batch, seq_len], right-padded.
@@ -665,9 +674,19 @@ class DecisionModel(PreTrainedModel):
         """
         if attention_mask is None:
             attention_mask = torch.ones(input_ids.shape, dtype=torch.long, device=input_ids.device)
+        seq_len = input_ids.size(1)
+        extra = -seq_len % PREFIX_BIDIR_LENGTH_MULTIPLE
+        if extra:
+            pad_token_id = getattr(self.config.text_config, "pad_token_id", None) or 0
+            input_ids = F.pad(input_ids, (0, extra), value=pad_token_id)
+            attention_mask = F.pad(attention_mask, (0, extra), value=0)
+            if position_ids is not None:
+                # Continues each row's positions into the padding, which no real token attends to
+                tail = position_ids[:, -1:] + torch.arange(1, extra + 1, device=position_ids.device)
+                position_ids = torch.cat([position_ids, tail], dim=1)
         dtype = self.model.get_input_embeddings().weight.dtype
         masks = prefix_bidir_layer_masks(self.model.config, attention_mask, prefix_end, dtype)
-        return self.model(
+        outputs = self.model(
             input_ids=input_ids,
             attention_mask=masks,
             position_ids=position_ids,
@@ -675,6 +694,9 @@ class DecisionModel(PreTrainedModel):
             return_dict=True,
             **kwargs,
         )
+        if extra:
+            outputs.last_hidden_state = outputs.last_hidden_state[:, :seq_len]
+        return outputs
 
     def get_input_embeddings(self) -> nn.Module:
         return self.model.get_input_embeddings()

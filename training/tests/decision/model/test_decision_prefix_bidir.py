@@ -27,6 +27,7 @@ from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
 
 import hmf.model.hybrid_zoo.models.model_register  # noqa: F401  # Registers hybrid and decision models
 from hmf.model.hybrid_zoo.models.decision.configuration_decision import DecisionConfig
+from hmf.model.hybrid_zoo.models.decision import modeling_decision
 from hmf.model.hybrid_zoo.models.decision.modeling_decision import (
     DecisionModel,
     prefix_bidir_layer_masks,
@@ -234,7 +235,9 @@ def test_state_and_question_attend_both_ways_past_window(attn_implementation, ex
 
 
 @pytest.mark.parametrize("attn_implementation", ATTENTION)
-def test_every_layer_gets_same_mask_without_window(attn_implementation, exact_float32):
+def test_every_layer_gets_same_mask_without_window(attn_implementation, exact_float32, monkeypatch):
+    # Compared exactly with a run at the prompt's own length, so the model does not pad it here
+    monkeypatch.setattr(modeling_decision, "PREFIX_BIDIR_LENGTH_MULTIPLE", 1)
     model = _model(attn_implementation)
     prompt = STATE + QUESTIONS[0]
     input_ids, attention_mask = _ids(prompt)
@@ -294,6 +297,61 @@ def test_backbone_gets_token_ids():
     _hidden(model, STATE + QUESTIONS[0], prefix_end=[len(STATE)])
     assert calls[0]["input_ids"] is not None and calls[0].get("inputs_embeds") is None
     assert set(calls[0]["attention_mask"]) == {SLIDING, FULL}
+
+
+def _backbone_lengths(model, run) -> list:
+    """The sequence lengths the backbone is given while run() runs."""
+    lengths = []
+    forward = model.model.forward
+
+    def spy(*args, **kwargs):
+        # The bidirectional mode gives the backbone embeddings rather than token ids
+        inputs = kwargs["input_ids"] if kwargs.get("input_ids") is not None else kwargs["inputs_embeds"]
+        lengths.append(inputs.size(1))
+        return forward(*args, **kwargs)
+
+    model.model.forward = spy
+    try:
+        run()
+    finally:
+        model.model.forward = forward
+    return lengths
+
+
+def _answer(model, rows, prefix_ends):
+    input_ids, attention_mask = _ids(*rows)
+    with torch.no_grad():
+        return model(
+            input_ids=input_ids, attention_mask=attention_mask,
+            opt_idx=torch.tensor([[0, 1, 2]] * len(rows), device=DEVICE),
+            answer_idx=torch.tensor([len(row) - 1 for row in rows], device=DEVICE),
+            prefix_end=torch.tensor(prefix_ends, device=DEVICE),
+        ).log_probs
+
+
+def test_prefix_bidir_pads_batches_to_multiple_of_8():
+    rows, prefix_ends = [STATE + QUESTIONS[0], STATE[:6] + QUESTIONS[1]], [len(STATE), 6]
+    assert len(rows[0]) % modeling_decision.PREFIX_BIDIR_LENGTH_MULTIPLE != 0
+    model = _model("sdpa")
+    assert _backbone_lengths(model, lambda: _answer(model, rows, prefix_ends)) == [16]
+    # The backbone's hidden states come back at the batch's own length
+    assert _hidden(model, *rows, prefix_end=prefix_ends).size(1) == len(rows[0])
+    for decision_attention in ("causal", "bidirectional"):
+        other = _model("sdpa", decision_attention=decision_attention)
+        assert _backbone_lengths(other, lambda: _answer(other, rows, prefix_ends)) == [len(rows[0])]
+
+
+@pytest.mark.parametrize("attn_implementation", ATTENTION)
+def test_padding_to_multiple_of_8_leaves_answers_unchanged(attn_implementation, exact_float32, monkeypatch):
+    rows, prefix_ends = [STATE + QUESTIONS[0], STATE[:6] + QUESTIONS[1]], [len(STATE), 6]
+    model = _model(attn_implementation)
+    padded = _answer(model, rows, prefix_ends), _hidden(model, *rows, prefix_end=prefix_ends)
+    monkeypatch.setattr(modeling_decision, "PREFIX_BIDIR_LENGTH_MULTIPLE", 1)
+    unpadded = _answer(model, rows, prefix_ends), _hidden(model, *rows, prefix_end=prefix_ends)
+    real = torch.tensor([[1] * len(rows[0]), [1] * len(rows[1]) + [0] * (len(rows[0]) - len(rows[1]))], device=DEVICE)
+    # Padded keys get no weight, so only the order of float32 sums changes, by about 1e-5 on the CPU
+    torch.testing.assert_close(padded[0], unpadded[0], **TOLERANCE)
+    torch.testing.assert_close(padded[1][real.bool()], unpadded[1][real.bool()], **TOLERANCE)
 
 
 def test_causal_and_bidirectional_ignore_prefix_end(exact_float32):
