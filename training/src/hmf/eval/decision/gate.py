@@ -307,21 +307,36 @@ def evaluate_gate(
     """
     What a fitted gate takes of other rows, by kind and overall: the share of the rows taken, and the
     accuracy of the taken answers, to check that the threshold holds on rows it was not fitted on.
+
+    Each kind also has by_label, which gives, for each label by its option's name, how many rows have
+    it, how many of those are taken, and which answers the taken ones are (taken_as, by option name).
+    A caller that sends the answers not taken to a fallback can compute from it measures other than
+    accuracy, such as the F1 of one option, since a row's errors are then only its wrongly taken
+    answers.
     """
     counts: Dict[str, List[int]] = {}
+    labels: Dict[str, Dict[str, Dict[str, Any]]] = {}
     for row, probs in zip(rows, probabilities):
+        names = option_names(row)
         top = max(range(len(probs)), key=probs.__getitem__)
-        taken = takes(gate, row["kind"], option_names(row)[top], probs[top])
+        taken = takes(gate, row["kind"], names[top], probs[top])
         rows_taken_right = counts.setdefault(row["kind"], [0, 0, 0])
         rows_taken_right[0] += 1
         rows_taken_right[1] += bool(taken)
         rows_taken_right[2] += bool(taken) and top == int(row["label"])
+        label = labels.setdefault(row["kind"], {}).setdefault(
+            names[int(row["label"])], {"rows": 0, "taken": 0, "taken_as": {}}
+        )
+        label["rows"] += 1
+        if taken:
+            label["taken"] += 1
+            label["taken_as"][names[top]] = label["taken_as"].get(names[top], 0) + 1
 
     def block(n: int, taken: int, right: int) -> Dict[str, Any]:
         return {"rows": n, "taken": taken, "share": taken / n if n else 0.0,
                 "accuracy": right / taken if taken else None}
 
-    report = {"by_kind": {kind: block(*c) for kind, c in sorted(counts.items())}}
+    report = {"by_kind": {kind: {**block(*c), "by_label": labels[kind]} for kind, c in sorted(counts.items())}}
     report["overall"] = block(*(sum(c[i] for c in counts.values()) for i in range(3)))
     report.update({key: gate[key] for key in ("rule", "target")})
     return report

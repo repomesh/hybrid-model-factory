@@ -182,3 +182,28 @@ def test_evaluate_gate():
     # Taken: the first two (act, at 0.9 and 0.8), one of them right
     assert report["overall"] == {"rows": 4, "taken": 2, "share": 0.5, "accuracy": 0.5}
     assert report["by_kind"]["choice"]["taken"] == 2
+
+
+def test_evaluate_gate_counts_each_labels_rows_and_taken_answers():
+    gate = {"rule": "accuracy", "target": 0.9, "take_options": None, "thresholds": {"choice": 0.75, "noul": 0.8}}
+    # Noul rows have no options, so their options are false and true, in that order.
+    rows = [_choice_row(0), _choice_row(1), _choice_row(1), _choice_row(0)] + [
+        {"kind": "noul", "label": label} for label in (1, 1, 0, 0, 1)
+    ]
+    probabilities = [[0.9, 0.1], [0.8, 0.2], [0.1, 0.9], [0.6, 0.4]] + [
+        [0.1, 0.9], [0.95, 0.05], [0.9, 0.1], [0.3, 0.7], [0.4, 0.6]
+    ]
+
+    report = evaluate_gate(gate, rows, probabilities)
+
+    # Choice: act is taken twice (one right, one a wait row), wait once (right), and the fourth row is not taken.
+    assert report["by_kind"]["choice"]["by_label"] == {
+        "act": {"rows": 2, "taken": 1, "taken_as": {"act": 1}},
+        "wait": {"rows": 2, "taken": 2, "taken_as": {"act": 1, "wait": 1}},
+    }
+    # Noul: two true rows are taken, one answered true and one false, and one false row is taken as false.
+    assert report["by_kind"]["noul"]["by_label"] == {
+        "true": {"rows": 3, "taken": 2, "taken_as": {"true": 1, "false": 1}},
+        "false": {"rows": 2, "taken": 1, "taken_as": {"false": 1}},
+    }
+    assert report["by_kind"]["noul"]["taken"] == 3 and report["by_kind"]["noul"]["accuracy"] == 2 / 3
