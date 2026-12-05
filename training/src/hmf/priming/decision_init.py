@@ -46,11 +46,14 @@ logger = get_logger(__name__)
 # model.language_model. Gemma 4's 12B is gemma4_unified, a class of its own with the same layout, and its 26B-A4B is
 # gemma4 with a mixture of experts in every layer. Inkling 2 Mini (inkling2_loop) runs its middle layers several
 # times with shared weights, and its checkpoint stores its experts in NVFP4, which transformers loads as bfloat16.
+# Qwen4's mixture of experts (qwen4_moe) keeps its multi-token prediction layer in the checkpoint, which the
+# multimodal class does not load.
 MULTIMODAL_CLASSES = {
     "gemma4": "Gemma4ForConditionalGeneration",
     "gemma4_unified": "Gemma4UnifiedForConditionalGeneration",
     "inkling2": "Inkling2ForConditionalGeneration",
     "inkling2_loop": "Inkling2LoopForConditionalGeneration",
+    "qwen4_moe": "Qwen4MoeForConditionalGeneration",
 }
 
 
@@ -90,6 +93,8 @@ class DecisionInitConfig:
             hidden size], holds the rows of a label head, for decision_head_init "rows_file". Defaults to None.
         decision_attention: How the backbone attends over the prompt, "causal", "bidirectional", or
             "prefix_bidir" (see DecisionConfig). Defaults to "causal".
+        decision_indexed_attention: How indexed attention layers (Qwen4's) attend when decision_attention is
+            bidirectional, "sparse" or "dense" (see DecisionConfig). Defaults to "sparse".
         seed: Seed for the head's initialization. If None, the initialization is not seeded and
             differs between runs. Defaults to None.
         copy_auxiliary_files: Whether to copy auxiliary files (e.g., system prompts, tokenizer
@@ -110,6 +115,7 @@ class DecisionInitConfig:
     decision_label_logits: str = "float32"
     decision_label_rows_file: Optional[str] = None
     decision_attention: str = "causal"
+    decision_indexed_attention: str = "sparse"
     seed: Optional[int] = None
     copy_auxiliary_files: bool = False
 
@@ -261,6 +267,7 @@ def _head_kwargs(
         "decision_head_dropout": config.decision_head_dropout,
         "decision_head_init": resolve_head_init(config),
         "decision_attention": config.decision_attention,
+        "decision_indexed_attention": config.decision_indexed_attention,
     }
 
 

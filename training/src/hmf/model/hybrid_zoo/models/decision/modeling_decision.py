@@ -64,6 +64,7 @@ from transformers.utils import ModelOutput
 from hmf.model.model_utils.allgather_sp_helper import ZigZagGatherScatter, get_zigzag_indices
 
 from .configuration_decision import DecisionConfig
+from .indexed_attention import install_bidirectional_indexing
 
 
 # A large negative value rather than -inf for masked logits, which keeps the softmax finite even if a
@@ -574,6 +575,12 @@ class DecisionModel(PreTrainedModel):
                 f"decision_attention={config.decision_attention!r} needs a stock Hugging Face backbone, whose "
                 f"attention takes a 4D mask, and {type(self.model).__name__} is one of HMF's hybrid backbones."
             )
+        # Indexed attention (Qwen4's) is made bidirectional in its indexers' selection (see indexed_attention.py)
+        if "indexed_attention" in (getattr(config.text_config, "layer_types", None) or []):
+            if config.decision_attention == "prefix_bidir":
+                raise ValueError("decision_attention='prefix_bidir' does not support indexed attention layers.")
+            if config.decision_attention == "bidirectional":
+                install_bidirectional_indexing(self.model, config.decision_indexed_attention)
         # Set by the training workflow when sequence parallelism is enabled
         self.sequence_parallel_group = None
         if getattr(config.text_config, "moe_topk_renormalize", True) is False:
@@ -594,7 +601,11 @@ class DecisionModel(PreTrainedModel):
         token attends to padding. On a hybrid backbone with recurrent layers (layer type
         linear_attention, as Qwen3.5's Gated DeltaNet layers), only the full attention layers get
         it, and the recurrent layers, which are causal by construction, get the padding mask of the
-        causal path.
+        causal path. Indexed attention layers (Qwen4's) get the counts of valid tokens that their
+        indexers expect, and attend in both directions through their indexers' selection (see
+        indexed_attention.py), with SDPA or eager attention. A backbone with a per-layer n-gram
+        embedding (Qwen4's ple_layer_ids) is also given the token ids, which it would otherwise have
+        to recover from the embeddings.
 
         Args:
             input_ids: Token ids of shape [batch, seq_len], right-padded.
@@ -621,7 +632,7 @@ class DecisionModel(PreTrainedModel):
         if "linear_attention" in layer_types:
             from transformers.masking_utils import create_recurrent_attention_mask
 
-            unknown = set(layer_types) - {"full_attention", "linear_attention"}
+            unknown = set(layer_types) - {"full_attention", "linear_attention", "indexed_attention"}
             if unknown:
                 raise ValueError(f"decision_attention='bidirectional' does not support layer types {sorted(unknown)}.")
             mask = {
@@ -634,6 +645,19 @@ class DecisionModel(PreTrainedModel):
                     position_ids=position_ids,
                 ),
             }
+            if "indexed_attention" in layer_types:
+                from transformers.masking_utils import create_compression_mask
+
+                if (getattr(self.model.config, "_attn_implementation", None) or "").startswith("flash"):
+                    raise ValueError(
+                        "Bidirectional indexed attention needs SDPA or eager attention: flash attention ignores the "
+                        "indexers' selection."
+                    )
+                mask["indexed_attention"] = create_compression_mask(
+                    config=self.model.config, inputs_embeds=inputs_embeds, attention_mask=attention_mask
+                )
+        if getattr(self.model.config, "ple_layer_ids", None):
+            kwargs["ple_input_ids"] = input_ids
         if getattr(self.model.config, "_attn_implementation", None) == "flash_attention_2":
             # Flash attention ignores the mask's shape and needs to be told not to be causal
             kwargs["is_causal"] = False

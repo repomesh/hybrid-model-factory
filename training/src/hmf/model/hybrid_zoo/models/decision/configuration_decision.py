@@ -20,6 +20,9 @@ from transformers.models.auto import CONFIG_MAPPING, AutoConfig
 # How the backbone can attend over the prompt (decision_attention)
 DECISION_ATTENTION = ("causal", "bidirectional", "prefix_bidir")
 
+# How indexed attention layers (Qwen4's) attend when decision_attention is bidirectional (decision_indexed_attention)
+INDEXED_ATTENTION = ("sparse", "dense")
+
 # The decision heads (decision_head_type). The label heads read the LM head's rows of the options' labels.
 DECISION_HEAD_TYPES = ("pointer", "label", "label_trained", "label_pointer")
 LABEL_HEAD_TYPES = ("label", "label_trained", "label_pointer")
@@ -85,6 +88,12 @@ class DecisionConfig(PreTrainedConfig):
             attention layers do, and the model takes each prompt's prefix_end, the length of its state
             part. Both bidirectional modes need a stock Hugging Face backbone and no sequence
             parallelism, and prefix_bidir also needs SDPA or eager attention. Defaults to "causal".
+        decision_indexed_attention: How indexed attention layers (Qwen4's, layer type indexed_attention), in which
+            each query attends to the tokens its indexer selects within a budget, attend when decision_attention is
+            bidirectional: "sparse", where each query selects within the budget from the whole prompt rather than
+            from the tokens before it, or "dense", where each query attends to the whole prompt. The two are the
+            same for prompts no longer than the budget. Both need SDPA or eager attention, and indexed attention
+            layers do not support prefix_bidir. Defaults to "sparse".
     """
 
     model_type = "hmf_decision"
@@ -105,6 +114,7 @@ class DecisionConfig(PreTrainedConfig):
         decision_head_init: str = "random",
         source_model_name_or_path: Optional[str] = None,
         decision_attention: str = "causal",
+        decision_indexed_attention: str = "sparse",
         **kwargs,
     ):
         if isinstance(text_config, dict):
@@ -119,6 +129,10 @@ class DecisionConfig(PreTrainedConfig):
             raise ValueError(f"`decision_head_dropout` must be in [0, 1), got {decision_head_dropout}.")
         if decision_attention not in DECISION_ATTENTION:
             raise ValueError(f"`decision_attention` must be one of {DECISION_ATTENTION}, got {decision_attention!r}.")
+        if decision_indexed_attention not in INDEXED_ATTENTION:
+            raise ValueError(
+                f"`decision_indexed_attention` must be one of {INDEXED_ATTENTION}, got {decision_indexed_attention!r}."
+            )
         if decision_head_type not in DECISION_HEAD_TYPES:
             raise ValueError(f"`decision_head_type` must be one of {DECISION_HEAD_TYPES}, got {decision_head_type!r}.")
         if decision_label_logits not in LABEL_LOGITS_DTYPES:
@@ -157,6 +171,7 @@ class DecisionConfig(PreTrainedConfig):
         self.decision_head_init = decision_head_init
         self.source_model_name_or_path = source_model_name_or_path
         self.decision_attention = decision_attention
+        self.decision_indexed_attention = decision_indexed_attention
 
         # The decision model has no LM head, so there is nothing to tie
         kwargs["tie_word_embeddings"] = False
