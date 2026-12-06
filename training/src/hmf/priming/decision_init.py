@@ -95,6 +95,8 @@ class DecisionInitConfig:
             "prefix_bidir" (see DecisionConfig). Defaults to "causal".
         decision_indexed_attention: How indexed attention layers (Qwen4's) attend when decision_attention is
             bidirectional, "sparse" or "dense" (see DecisionConfig). Defaults to "sparse".
+        decision_ngram_device: Where the backbone's n-gram embedding tables (Qwen4's) are kept, None or "cpu" (see
+            DecisionConfig). Defaults to None.
         seed: Seed for the head's initialization. If None, the initialization is not seeded and
             differs between runs. Defaults to None.
         copy_auxiliary_files: Whether to copy auxiliary files (e.g., system prompts, tokenizer
@@ -116,6 +118,7 @@ class DecisionInitConfig:
     decision_label_rows_file: Optional[str] = None
     decision_attention: str = "causal"
     decision_indexed_attention: str = "sparse"
+    decision_ngram_device: Optional[str] = None
     seed: Optional[int] = None
     copy_auxiliary_files: bool = False
 
@@ -268,6 +271,7 @@ def _head_kwargs(
         "decision_head_init": resolve_head_init(config),
         "decision_attention": config.decision_attention,
         "decision_indexed_attention": config.decision_indexed_attention,
+        "decision_ngram_device": config.decision_ngram_device,
     }
 
 

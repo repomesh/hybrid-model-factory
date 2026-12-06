@@ -14,6 +14,7 @@ sequence parallel group (see DecisionModel and DecisionTrainer).
 """
 
 import math
+import os
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
 from ...data import DecisionDataCollator, get_dataset, get_template_and_fix_tokenizer
@@ -77,6 +78,39 @@ def _check_prefix_end(model, dataset_module: Dict[str, Any]) -> None:
                     f"The model has decision_attention: prefix_bidir, which needs each prompt's prefix_end, and the "
                     f"tokenized {name} has none. Tokenize the data with decision_prompt_format: strands_chat."
                 )
+
+
+def _check_ngram_device(model, finetuning_args: "FinetuningArguments", training_args=None) -> None:
+    """
+    For a model whose n-gram embedding tables are kept in CPU memory (decision_ngram_device: cpu), refuses full
+    fine-tuning, which would train them, and DeepSpeed and FSDP, which would broadcast, flatten, or shard them, keeps
+    them frozen, and names them, as the model to be trained names them, in the list that DistributedDataParallel
+    leaves out of its device check and broadcasts (see cpu_tables.py).
+    """
+    from ...model.hybrid_zoo.models.decision.cpu_tables import freeze_ngram_tables, ignore_ngram_tables_in_ddp
+
+    if getattr(model.config, "decision_ngram_device", None) != "cpu":
+        return
+    if finetuning_args.finetuning_type == "full":
+        raise ValueError(
+            "decision_ngram_device: cpu keeps the n-gram embedding tables frozen in CPU memory, so finetuning_type: "
+            "full is not supported; use LoRA."
+        )
+    from transformers.integrations import is_deepspeed_zero3_enabled
+
+    # DeepSpeed and FSDP set up through an accelerate config rather than the training arguments are caught too
+    # (transformers' is_fsdp_enabled also needs FSDP_CPU_RAM_EFFICIENT_LOADING, so the variable is read directly)
+    from_accelerate = any(
+        os.environ.get(name, "false").lower() == "true" for name in ("ACCELERATE_USE_DEEPSPEED", "ACCELERATE_USE_FSDP")
+    )
+    configured = training_args is not None and (training_args.deepspeed or training_args.fsdp)
+    if configured or from_accelerate or is_deepspeed_zero3_enabled():
+        raise ValueError(
+            "decision_ngram_device: cpu does not support DeepSpeed or FSDP yet; train with one process per GPU "
+            "(DistributedDataParallel)."
+        )
+    freeze_ngram_tables(model)
+    ignore_ngram_tables_in_ddp(model)
 
 
 def _base_prompt_settings(model_args: "ModelArguments") -> Dict[str, Any]:
@@ -253,6 +287,7 @@ def run_decision(
     model = load_model(tokenizer, model_args, finetuning_args, training_args.do_train)
     mark_zero3_leaf_modules(model)  # before the Trainer starts DeepSpeed
     _check_prefix_end(model, dataset_module)
+    _check_ngram_device(model, finetuning_args, training_args)
     if getattr(model.config, "model_type", None) != "hmf_decision":
         raise ValueError(
             f"{model_args.model_name_or_path} is not a decision model (model_type "

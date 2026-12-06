@@ -23,6 +23,9 @@ DECISION_ATTENTION = ("causal", "bidirectional", "prefix_bidir")
 # How indexed attention layers (Qwen4's) attend when decision_attention is bidirectional (decision_indexed_attention)
 INDEXED_ATTENTION = ("sparse", "dense")
 
+# Where the backbone's n-gram embedding tables (Qwen4's) are kept (decision_ngram_device)
+NGRAM_DEVICES = (None, "cpu")
+
 # The decision heads (decision_head_type). The label heads read the LM head's rows of the options' labels.
 DECISION_HEAD_TYPES = ("pointer", "label", "label_trained", "label_pointer")
 LABEL_HEAD_TYPES = ("label", "label_trained", "label_pointer")
@@ -94,6 +97,10 @@ class DecisionConfig(PreTrainedConfig):
             from the tokens before it, or "dense", where each query attends to the whole prompt. The two are the
             same for prompts no longer than the budget. Both need SDPA or eager attention, and indexed attention
             layers do not support prefix_bidir. Defaults to "sparse".
+        decision_ngram_device: Where the backbone's n-gram embedding tables (Qwen4's ple_layer_ids) are kept: None,
+            with the rest of the model, or "cpu", in CPU memory whatever device the model moves to, frozen, and left
+            out of DistributedDataParallel's broadcasts (see cpu_tables.py). With "cpu", the tables cannot be trained,
+            and DeepSpeed and FSDP are not supported. Defaults to None.
     """
 
     model_type = "hmf_decision"
@@ -115,6 +122,7 @@ class DecisionConfig(PreTrainedConfig):
         source_model_name_or_path: Optional[str] = None,
         decision_attention: str = "causal",
         decision_indexed_attention: str = "sparse",
+        decision_ngram_device: Optional[str] = None,
         **kwargs,
     ):
         if isinstance(text_config, dict):
@@ -133,6 +141,8 @@ class DecisionConfig(PreTrainedConfig):
             raise ValueError(
                 f"`decision_indexed_attention` must be one of {INDEXED_ATTENTION}, got {decision_indexed_attention!r}."
             )
+        if decision_ngram_device not in NGRAM_DEVICES:
+            raise ValueError(f"`decision_ngram_device` must be one of {NGRAM_DEVICES}, got {decision_ngram_device!r}.")
         if decision_head_type not in DECISION_HEAD_TYPES:
             raise ValueError(f"`decision_head_type` must be one of {DECISION_HEAD_TYPES}, got {decision_head_type!r}.")
         if decision_label_logits not in LABEL_LOGITS_DTYPES:
@@ -172,6 +182,7 @@ class DecisionConfig(PreTrainedConfig):
         self.source_model_name_or_path = source_model_name_or_path
         self.decision_attention = decision_attention
         self.decision_indexed_attention = decision_indexed_attention
+        self.decision_ngram_device = decision_ngram_device
 
         # The decision model has no LM head, so there is nothing to tie
         kwargs["tie_word_embeddings"] = False

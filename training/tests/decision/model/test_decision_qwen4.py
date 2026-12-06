@@ -226,6 +226,8 @@ def test_lora_on_every_linear_layer_trains_attention_and_gated_deltanet(converte
     lora = [name for name, param in model.named_parameters() if "lora_A" in name and param.requires_grad]
     assert any("self_attn.q_proj" in name for name in lora) and any("self_attn.o_proj" in name for name in lora)
     assert any("linear_attn.in_proj_qkv" in name for name in lora)
+    # The indexer's projection gets no gradient through the top-k choice, so it has no adapter
+    assert not any("index_qk_proj" in name for name in lora)
     encoded = _encoded(converted)
     before = {name: param.detach().clone() for name, param in model.named_parameters() if param.requires_grad}
     optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-2)
@@ -379,3 +381,123 @@ def test_bidirectional_selection_of_a_prompts_last_token_is_the_causal_one():
     for row, last in ((0, 6), (1, 4)):
         assert set(causal[row, last].tolist()) - {-1} == set(bidirectional[row, last].tolist()) - {-1}
     assert (bidirectional[0, 0] >= 0).sum() == (bidirectional[0, 6] >= 0).sum() == 5  # 2 groups + the tail
+
+
+needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU to move the model to")
+
+
+def _load_with_cpu_tables(output_dir: str):
+    """The converted model with decision_ngram_device "cpu", loaded in CPU memory."""
+    config = DecisionConfig.from_pretrained(output_dir)
+    config.decision_ngram_device = "cpu"
+    return AutoModel.from_pretrained(output_dir, config=config, dtype=torch.float32)
+
+
+def _tables(model) -> list:
+    from hmf.model.hybrid_zoo.models.decision.cpu_tables import ngram_tables
+
+    return [table for _, table in ngram_tables(model)]
+
+
+@needs_cuda
+def test_ngram_tables_stay_in_cpu_memory_when_the_model_moves(converted):
+    model = _load_with_cpu_tables(converted["output_dir"]).to("cuda")
+    assert _tables(model) and all(table.weight.device.type == "cpu" for table in _tables(model))
+    assert all(not table.weight.requires_grad for table in _tables(model))
+    others = [param for name, param in model.named_parameters() if "ngram_embedding" not in name]
+    assert all(param.device.type == "cuda" for param in others)
+    # A dtype change casts the tables in CPU memory, so that a forward pass still runs outside autocast
+    model.to(torch.bfloat16).eval()
+    assert all(table.weight.dtype == torch.bfloat16 and table.weight.device.type == "cpu" for table in _tables(model))
+    with torch.no_grad():
+        assert torch.isfinite(model(**_inputs(_encoded(converted))).log_probs).all()
+
+
+@needs_cuda
+def test_training_loads_ngram_tables_in_cpu_memory_despite_a_gpu_device_map(converted, tmp_path):
+    from hmf.hparams.parser import _parse_train_args
+    from hmf.model import load_model, load_tokenizer
+
+    output_dir = tmp_path / "cpu_tables"
+    _load_with_cpu_tables(converted["output_dir"]).save_pretrained(output_dir)
+    AutoTokenizer.from_pretrained(converted["output_dir"]).save_pretrained(output_dir)
+    model_args, _, _, finetuning_args, _ = _parse_train_args({
+        "model_name_or_path": str(output_dir), "stage": "decision", "do_train": True, "finetuning_type": "lora",
+        "lora_rank": 4, "lora_target": "all", "output_dir": "unused", "report_to": "none",
+    })
+    model_args.device_map = {"": torch.cuda.current_device()}  # as get_train_args sets it for training
+    model = load_model(load_tokenizer(model_args)["tokenizer"], model_args, finetuning_args, is_trainable=True)
+    assert _tables(model) and all(table.weight.device.type == "cpu" for table in _tables(model))
+
+
+@needs_cuda
+def test_trainer_keeps_ngram_tables_in_cpu_memory(converted, tmp_path):
+    args = transformers.TrainingArguments(output_dir=str(tmp_path), report_to=[])
+    trainer = transformers.Trainer(model=_load_with_cpu_tables(converted["output_dir"]), args=args)
+    assert next(trainer.model.decision_head.parameters()).device.type == "cuda"
+    assert all(table.weight.device.type == "cpu" for table in _tables(trainer.model))
+
+
+@needs_cuda
+def test_ngram_tables_move_with_the_model_without_the_setting(converted):
+    model = AutoModel.from_pretrained(converted["output_dir"], dtype=torch.float32).to("cuda")
+    assert _tables(model) and all(table.weight.device.type == "cuda" for table in _tables(model))
+
+
+@needs_cuda
+def test_ngram_tables_in_cpu_memory_give_the_same_answers(converted):
+    encoded = _encoded(converted)
+    on_gpu = AutoModel.from_pretrained(converted["output_dir"], dtype=torch.float32).to("cuda").eval()
+    on_cpu = _load_with_cpu_tables(converted["output_dir"]).to("cuda").eval()
+    with torch.no_grad():
+        torch.testing.assert_close(on_cpu(**_inputs(encoded)).log_probs, on_gpu(**_inputs(encoded)).log_probs,
+                                   rtol=0, atol=0)
+
+
+def test_saved_model_keeps_its_ngram_tables_in_cpu_memory(converted, tmp_path):
+    model = _load_with_cpu_tables(converted["output_dir"]).to(DEVICE).eval()
+    encoded = _encoded(converted)
+    model.save_pretrained(tmp_path / "saved")
+    saved = load_file(tmp_path / "saved" / "model.safetensors")
+    assert any("ngram_embedding" in key for key in saved)  # saved in Qwen4's split layout (split_ngram_parts)
+    reloaded = AutoModel.from_pretrained(tmp_path / "saved", dtype=torch.float32).to(DEVICE).eval()
+    assert reloaded.config.decision_ngram_device == "cpu"
+    assert all(table.weight.device.type == "cpu" for table in _tables(reloaded))
+    with torch.no_grad():
+        torch.testing.assert_close(reloaded(**_inputs(encoded)).log_probs, model(**_inputs(encoded)).log_probs,
+                                   rtol=0, atol=0)
+
+
+def test_training_refuses_full_fine_tuning_of_ngram_tables_in_cpu_memory(converted):
+    from types import SimpleNamespace
+
+    from hmf.train.decision.workflow import _check_ngram_device
+
+    model = _load_with_cpu_tables(converted["output_dir"])
+    with pytest.raises(ValueError, match="finetuning_type: full"):
+        _check_ngram_device(model, SimpleNamespace(finetuning_type="full"))
+    _check_ngram_device(model, SimpleNamespace(finetuning_type="lora"))
+    names = [name for name, _ in model.named_parameters() if "ngram_embedding" in name]
+    assert names and set(names) <= set(model._ddp_params_and_buffers_to_ignore)
+
+
+@pytest.mark.parametrize("variable", ["ACCELERATE_USE_DEEPSPEED", "ACCELERATE_USE_FSDP"])
+def test_training_refuses_deepspeed_and_fsdp_from_an_accelerate_config(converted, monkeypatch, variable):
+    from types import SimpleNamespace
+
+    from hmf.train.decision.workflow import _check_ngram_device
+
+    model = _load_with_cpu_tables(converted["output_dir"])
+    lora = SimpleNamespace(finetuning_type="lora")
+    monkeypatch.setenv(variable, "true")
+    with pytest.raises(ValueError, match="does not support DeepSpeed or FSDP"):
+        _check_ngram_device(model, lora)
+    with pytest.raises(ValueError, match="does not support DeepSpeed or FSDP"):
+        _check_ngram_device(model, lora, SimpleNamespace(deepspeed=None, fsdp=""))
+
+
+def test_ngram_tables_in_cpu_memory_need_a_backbone_with_ngram_tables():
+    text = transformers.Qwen3Config(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=1,
+                                    num_attention_heads=2, num_key_value_heads=1, head_dim=16).to_dict()
+    with pytest.raises(ValueError, match="needs n-gram embedding tables"):
+        AutoModel.from_config(DecisionConfig(text_config=text, decision_ngram_device="cpu"))

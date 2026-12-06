@@ -64,6 +64,7 @@ from transformers.utils import ModelOutput
 from hmf.model.model_utils.allgather_sp_helper import ZigZagGatherScatter, get_zigzag_indices
 
 from .configuration_decision import DecisionConfig
+from .cpu_tables import freeze_ngram_tables, ignore_ngram_tables_in_ddp, keep_ngram_tables_on_cpu
 from .indexed_attention import install_bidirectional_indexing
 
 
@@ -581,6 +582,19 @@ class DecisionModel(PreTrainedModel):
                 raise ValueError("decision_attention='prefix_bidir' does not support indexed attention layers.")
             if config.decision_attention == "bidirectional":
                 install_bidirectional_indexing(self.model, config.decision_indexed_attention)
+        # N-gram embedding tables (Qwen4's) kept in CPU memory (see cpu_tables.py)
+        if getattr(config, "decision_ngram_device", None) == "cpu":
+            from transformers.integrations.deepspeed import is_deepspeed_zero3_enabled
+
+            if is_deepspeed_zero3_enabled():
+                raise ValueError("decision_ngram_device: cpu does not support DeepSpeed ZeRO-3 yet.")
+            if not keep_ngram_tables_on_cpu(self.model):
+                raise ValueError(
+                    "decision_ngram_device: cpu needs n-gram embedding tables, and "
+                    f"{type(self.model).__name__} has none."
+                )
+            freeze_ngram_tables(self.model)
+            ignore_ngram_tables_in_ddp(self)
         # Set by the training workflow when sequence parallelism is enabled
         self.sequence_parallel_group = None
         if getattr(config.text_config, "moe_topk_renormalize", True) is False:

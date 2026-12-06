@@ -187,6 +187,12 @@ def patch_config(
     if not (is_deepspeed_zero3_enabled() or is_fsdp_enabled()) and init_kwargs["low_cpu_mem_usage"]:
         if "device_map" not in init_kwargs and model_args.device_map:
             init_kwargs["device_map"] = model_args.device_map  # device map requires low_cpu_mem_usage=True
+            # A decision model whose n-gram tables stay in CPU memory (decision_ngram_device: cpu) loads in CPU memory,
+            # so that no GPU holds the tables even briefly, and the Trainer then moves the rest. Mapping only the
+            # tables to the CPU would make the Trainer treat the model as split across devices. Other loads through
+            # load_model (export, chat) load such a model in CPU memory too, which they then move as they need
+            if getattr(config, "decision_ngram_device", None) == "cpu":
+                init_kwargs["device_map"] = {"": "cpu"}
 
         if init_kwargs.get("device_map", None) == "auto":
             init_kwargs["offload_folder"] = model_args.offload_folder

@@ -40,6 +40,11 @@ def find_all_linear_modules(model: "PreTrainedModel", freeze_vision_tower: bool)
     if model_type == "hmf_decision":  # the pointer head is trained in full, not with LoRA
         forbidden_modules.add("decision_head")
 
+    # The projection of an indexed attention layer's indexer (Qwen4's) only scores the groups of tokens that each query
+    # attends to, and the top-k choice passes no gradient back to it, so an adapter on it would never train (and
+    # would stall DistributedDataParallel, which waits for every trainable parameter's gradient)
+    forbidden_modules.add("index_qk_proj")
+
     if freeze_vision_tower and model_type in COMPOSITE_MODELS:
         forbidden_modules.update(COMPOSITE_MODELS[model_type].vision_model_keys)
 
