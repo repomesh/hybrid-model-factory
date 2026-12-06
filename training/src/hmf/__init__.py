@@ -23,9 +23,18 @@ Force using torchrun: FORCE_TORCHRUN=1
 Set logging verbosity: HMF_VERBOSITY=WARN
 Use modelscope: USE_MODELSCOPE_HUB=1
 Use openmind: USE_OPENMIND_HUB=1
+Use kernels from the Hugging Face Hub: USE_HUB_KERNELS=YES
 """
 
+import os
+
 from .extras.env import VERSION
+
+
+# Transformers 5.26 kernelizes every model that from_pretrained loads when the kernels package is installed, which
+# swaps layers such as GELU and RMSNorm for kernels downloaded from the Hugging Face Hub. That changes outputs slightly
+# and needs network access, so HMF keeps the PyTorch layers unless USE_HUB_KERNELS says otherwise
+os.environ.setdefault("USE_HUB_KERNELS", "NO")
 
 
 __version__ = VERSION

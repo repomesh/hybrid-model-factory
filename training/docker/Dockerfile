@@ -25,12 +25,17 @@ RUN pip install --no-cache-dir --no-build-isolation \
 # Install HuggingFace packages
 RUN pip install --no-cache-dir \
     yunchang==0.6.1 \
-    transformers==5.24.0 \
+    transformers==5.26.0 \
     datasets==3.4.1 \
-    huggingface_hub==1.33.0 \
+    huggingface_hub==2.4.0 \
+    kernels==0.19.1 \
     tokenizers==0.23.3 \
     peft==0.22.0 \
     "jinja2>=3.1.6"
+
+# Transformers 5.26 replaces layers such as GELU and RMSNorm with kernels from the Hugging Face Hub in every model it
+# loads when the kernels package is installed; keep the PyTorch layers (HMF sets the same default)
+ENV USE_HUB_KERNELS=NO
 
 # Install accelerator packages
 RUN pip install --no-cache-dir \
