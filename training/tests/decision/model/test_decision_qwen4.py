@@ -302,7 +302,9 @@ def test_padded_batch_answers_as_each_prompt_alone(converted, mode):
     with torch.no_grad():
         together = model(**batch).log_probs
         alone = torch.cat([model(**_inputs(e)).log_probs for e in rows])
-    torch.testing.assert_close(together, alone, rtol=1e-5, atol=1e-5)
+    # Padding that leaked into the answers would move them by far more than this. TF32, which containers can force on
+    # for float32 matrix multiplies (TORCH_ALLOW_TF32_CUBLAS_OVERRIDE), moves them by up to 2e-4
+    torch.testing.assert_close(together, alone, rtol=1e-3, atol=1e-3)
 
 
 def test_gradient_checkpointing_recomputes_the_bidirectional_selection(converted):
