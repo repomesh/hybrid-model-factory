@@ -85,10 +85,18 @@ def find_expanded_modules(model: "PreTrainedModel", target_modules: list[str], n
     return module_names
 
 
+def _is_remote_code(cls: type) -> bool:
+    """Whether a class comes from a checkpoint's own code rather than from transformers."""
+    return not cls.__module__.startswith("transformers.")
+
+
 def register_autoclass(config: "PretrainedConfig", model: "PreTrainedModel", tokenizer: "PreTrainedTokenizer"):
-    if "AutoConfig" in getattr(config, "auto_map", {}):
+    # Only classes of a checkpoint's own code are registered, so that saving copies their files. A checkpoint's
+    # auto_map may name its own code while transformers loads a class of its own instead (Qwen4's tokenizer, for
+    # instance), and saving cannot copy that class's files.
+    if "AutoConfig" in getattr(config, "auto_map", {}) and _is_remote_code(config.__class__):
         config.__class__.register_for_auto_class()
-    if "AutoModelForCausalLM" in getattr(config, "auto_map", {}):
+    if "AutoModelForCausalLM" in getattr(config, "auto_map", {}) and _is_remote_code(model.__class__):
         model.__class__.register_for_auto_class()
-    if "AutoTokenizer" in tokenizer.init_kwargs.get("auto_map", {}):
+    if "AutoTokenizer" in tokenizer.init_kwargs.get("auto_map", {}) and _is_remote_code(tokenizer.__class__):
         tokenizer.__class__.register_for_auto_class()
