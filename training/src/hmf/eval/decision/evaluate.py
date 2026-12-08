@@ -21,14 +21,24 @@ how often those answers are right, which checks that its thresholds hold on rows
 With pairs, the file's rows come in adjacent pairs, and the report also has the pair metrics (see
 metrics.py). A pair file is scored whole, since the split and the sampling would separate the two rows
 of a pair, and a pair with a row longer than max_len is left out whole.
+
+With rows_out, each scored row's answer is also written to a JSON lines file, one line per row: its
+position among the evaluation's rows (rows left out for length keep their numbers, so two models' lines
+match by position even if one leaves out more), its kind, task and label, the answer (the option with
+the highest probability, by index and by name), that probability, the probabilities of every option,
+and whether the gate takes the answer (None without a gate). Two evaluations of the same file with the
+same split, limit and seed have the same rows in the same order, so their lines can be matched by
+position, which is how a caller compares two models on the same rows, answer by answer.
+
+    hmf decision-eval evaluate ... --data heldout.jsonl --split all --limit 0 --rows_out rows.jsonl
 """
 
 import json
 import os
-from typing import Any, Dict, Optional, Union
+from typing import Any, Dict, List, Optional, Union
 
 from .data import partition_rows, read_rows, sample_rows
-from .gate import evaluate_gate, format_gate
+from .gate import evaluate_gate, format_gate, option_names, takes
 from .metrics import DEFAULT_ORDINAL_SMOOTHING, format_summary, pair_metrics, predictions, summarize
 from .predictor import AUTO, DecisionPredictor
 
@@ -52,6 +62,7 @@ def evaluate(
     predictor: Optional[DecisionPredictor] = None,
     pairs: bool = False,
     cuda_graphs: bool = False,
+    rows_out: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Evaluates a trained decision model on a data file.
@@ -83,6 +94,7 @@ def evaluate(
         predictor: A DecisionPredictor to use instead of loading the model. Defaults to None.
         pairs: Whether the file's rows come in adjacent pairs, which adds the pair metrics. Defaults to False.
         cuda_graphs: Whether the model answers through CUDA graphs (see graphs.py). Defaults to False.
+        rows_out: A JSON lines file to write each scored row's answer to (see above). Defaults to None.
 
     Returns:
         The report, with the metrics overall and by kind, task, and confidence band, the temperatures, and
@@ -112,9 +124,10 @@ def evaluate(
     log_probs = predictor.log_probs(rows)
     if pairs:  # a pair is kept only if both of its rows are
         whole = [a is not None and b is not None for a, b in zip(log_probs[0::2], log_probs[1::2])]
-        kept = [(row, lp) for i, (row, lp) in enumerate(zip(rows, log_probs)) if whole[i // 2]]
+        positions = [i for i in range(len(rows)) if whole[i // 2]]
     else:
-        kept = [(row, lp) for row, lp in zip(rows, log_probs) if lp is not None]
+        positions = [i for i, lp in enumerate(log_probs) if lp is not None]
+    kept = [(rows[i], log_probs[i]) for i in positions]
     kinds = sorted({row["kind"] for row, _ in kept})
     temperatures = {kind: predictor.temperature(kind) if calibrated else 1.0 for kind in kinds}
     preds = predictions(
@@ -145,12 +158,49 @@ def evaluate(
     if calibrated and predictor.gate is not None:
         report["gate"] = evaluate_gate(predictor.gate, [row for row, _ in kept], [p.probs for p in preds])
         print(format_gate(predictor.gate, report["gate"]["by_kind"]))
+    if rows_out is not None:
+        gate = predictor.gate if calibrated else None
+        write_rows(rows_out, positions, [row for row, _ in kept], preds, gate)
+        print(f"Answers written to {rows_out}")
     if out is not None:
         os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
         with open(out, "w", encoding="utf-8") as f:
             json.dump(report, f, indent=2)
         print(f"Report written to {out}")
     return report
+
+
+def write_rows(
+    path: str, positions: List[int], rows: List[Dict[str, Any]], preds: List[Any], gate: Optional[Dict[str, Any]]
+) -> None:
+    """
+    Writes each scored row's answer to a JSON lines file, one line per row, in the order they were scored.
+
+    Args:
+        path: The file to write.
+        positions: Each row's position among the rows of the evaluation, before rows over max_len were left out.
+        rows: The rows scored.
+        preds: Their answers, at the evaluation's temperatures.
+        gate: The calibration's gate, or None, in which case no answer is marked taken or not.
+    """
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        for position, row, pred in zip(positions, rows, preds):
+            names = option_names(row)
+            top = max(range(len(pred.probs)), key=pred.probs.__getitem__)
+            probability = float(pred.probs[top])
+            line = {
+                "position": position,
+                "kind": row["kind"],
+                "task": row.get("task", "unknown"),
+                "label": int(row["label"]),
+                "answer": top,
+                "answer_name": names[top],
+                "probability": probability,
+                "probabilities": [float(p) for p in pred.probs],
+                "taken": takes(gate, row["kind"], names[top], probability),
+            }
+            f.write(json.dumps(line) + "\n")
 
 
 def format_pairs(metrics: Dict[str, Any]) -> str:

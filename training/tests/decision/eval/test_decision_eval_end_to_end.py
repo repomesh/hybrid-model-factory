@@ -214,3 +214,37 @@ def test_pair_file_refuses_a_split_a_limit_and_an_odd_number_of_rows(trained, tm
     odd.write_text("".join(json.dumps(trained["row"](i)) + "\n" for i in range(3)))
     with pytest.raises(ValueError, match="odd number of rows"):
         evaluate(trained["model_dir"], str(odd), trained["adapter_dir"], pairs=True)
+
+
+def test_each_scored_rows_answer_is_written_with_whether_the_gate_takes_it(trained, tmp_path):
+    rows = [json.loads(line) for line in open(trained["data"])]
+    settings = {"rule": "accuracy", "target": 0.0, "min_count": 1}
+    calibrate(trained["model_dir"], trained["data"], trained["adapter_dir"], split="all", limit=0,
+              min_rows_per_kind=20, gate=settings, predictor=_predictor(trained, calibration=None))
+    predictor = _predictor(trained)
+    path = tmp_path / "rows.jsonl"
+    report = evaluate(trained["model_dir"], trained["data"], trained["adapter_dir"], split="all", limit=0,
+                      predictor=predictor, rows_out=str(path))
+
+    lines = [json.loads(line) for line in open(path)]
+    assert [line["position"] for line in lines] == list(range(len(rows)))
+    assert [line["label"] for line in lines] == [int(row["label"]) for row in rows]
+    for line, probs in zip(lines, predictor.probabilities(rows)):
+        assert line["answer"] == max(range(len(probs)), key=probs.__getitem__)
+        assert line["probability"] == pytest.approx(max(probs))
+        assert line["probabilities"] == pytest.approx(list(probs))
+        assert line["taken"] == predictor.takes(line["kind"], line["answer_name"], line["probability"])
+    # The lines add up to the report's gate: as many taken, and as many of them right.
+    taken = [line for line in lines if line["taken"]]
+    assert len(taken) == report["gate"]["overall"]["taken"]
+    right = sum(line["answer"] == line["label"] for line in taken)
+    assert right == pytest.approx(report["gate"]["overall"]["accuracy"] * len(taken))
+    right_overall = sum(line["answer"] == line["label"] for line in lines)
+    assert right_overall == pytest.approx(report["overall"]["accuracy"] * len(lines))
+
+
+def test_answers_scored_without_a_gate_are_neither_taken_nor_left(trained, tmp_path):
+    path = tmp_path / "rows.jsonl"
+    evaluate(trained["model_dir"], trained["data"], trained["adapter_dir"], split="all", limit=0, raw=True,
+             predictor=_predictor(trained), rows_out=str(path))
+    assert {json.loads(line)["taken"] for line in open(path)} == {None}
