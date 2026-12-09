@@ -18,15 +18,22 @@ With decision_ngram_device "cpu", the decision model's n-gram tables:
 
 Training them, DeepSpeed, which broadcasts or partitions every parameter, and FSDP, which flattens or shards them,
 are not supported.
+
+Reading rows from a table in CPU memory makes the CPU wait for the GPU, which a CUDA graph cannot record. NGramRows
+lets a graph read them from fixed GPU buffers instead. The n-gram embeddings that own such tables return the buffers
+while the graph is recorded, and the buffers are filled outside the graph before each replay.
 """
 
-from typing import List, Tuple
+import contextlib
+import functools
+from typing import Callable, List, Tuple
 
 import torch
 import torch.nn as nn
 
 
 NGRAM_TABLE_NAME = "ngram_embedding"
+ROWS_ATTRIBUTE = "_ngram_rows"
 
 
 def ngram_tables(module: nn.Module) -> List[Tuple[str, nn.Embedding]]:
@@ -80,3 +87,60 @@ def ignore_ngram_tables_in_ddp(model: nn.Module) -> List[str]:
     model._ddp_params_and_buffers_to_ignore = sorted(set(getattr(model, "_ddp_params_and_buffers_to_ignore", []))
                                                      | set(names))
     return names
+
+
+def _rows_or_forward(embedding: nn.Module, method: Callable) -> Callable:
+    """Wraps an n-gram embedding's forward so that it returns its rows buffer while one is given (NGramRows.given)."""
+
+    @functools.wraps(method)
+    def forward(*args, **kwargs):
+        rows = vars(embedding).get(ROWS_ATTRIBUTE)
+        return method(*args, **kwargs) if rows is None else rows
+
+    forward.ngram_forward = method
+    return forward
+
+
+class NGramRows:
+    """
+    Fixed GPU buffers for the rows of a decision model's n-gram embeddings whose tables are kept in CPU memory (Qwen4's
+    PLE embeddings, the parents of its n-gram tables), so that a CUDA graph can be recorded around them (see the
+    module's docstring). Each embedding is given the token ids of the whole batch, as the decision model's pass from
+    prompt lengths (seq_lens) gives them, so its rows depend on those ids only. A model whose tables are on the GPU,
+    or that has none, has no such embeddings, and NGramRows then does nothing.
+
+    Args:
+        model: The decision model.
+    """
+
+    def __init__(self, model: nn.Module):
+        self.embeddings = [
+            module for module in model.modules()
+            if isinstance(getattr(module, NGRAM_TABLE_NAME, None), nn.Embedding)
+            and getattr(module, NGRAM_TABLE_NAME).weight.device.type == "cpu"
+        ]
+        for embedding in self.embeddings:
+            if not hasattr(vars(embedding).get("forward"), "ngram_forward"):
+                embedding.forward = _rows_or_forward(embedding, embedding.forward)
+
+    @torch.no_grad()
+    def rows(self, input_ids: torch.Tensor) -> List[torch.Tensor]:
+        """Each embedding's rows for these token ids, computed as its forward computes them, in new tensors."""
+        return [embedding.forward.ngram_forward(input_ids, None) for embedding in self.embeddings]
+
+    @torch.no_grad()
+    def fill(self, buffers: List[torch.Tensor], input_ids: torch.Tensor) -> None:
+        """Writes each embedding's rows for these token ids into its buffer, the buffers given in the order of rows."""
+        for buffer, rows in zip(buffers, self.rows(input_ids)):
+            buffer.copy_(rows)
+
+    @contextlib.contextmanager
+    def given(self, buffers: List[torch.Tensor]):
+        """Makes each embedding return its buffer within the block, rather than reading its table."""
+        try:
+            for embedding, buffer in zip(self.embeddings, buffers):
+                setattr(embedding, ROWS_ATTRIBUTE, buffer)
+            yield
+        finally:
+            for embedding in self.embeddings:
+                vars(embedding).pop(ROWS_ATTRIBUTE, None)

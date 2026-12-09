@@ -27,12 +27,21 @@ bidirectional attention therefore skips the indexer (install_short_prompt_attent
 in which every query sees its prompt's tokens, the mask the selection would have given, with the same attention
 computation. Longer batches, and calls with a cache, run the indexer as above. Only bidirectional attention takes this
 path; causal attention is left as the backbone has it.
+
+A batch within the budget may instead come with each prompt's boundaries (cu_seq_lens_q and the rest, which the
+decision model passes when it is given the prompts' lengths, seq_lens), and no mask. The layer then attends with flash
+attention 2, which reads the boundaries, so that the pass makes the CPU wait for nothing and can be recorded in a CUDA
+graph. The backbone itself keeps the attention it was loaded with, since Qwen4 declares flash attention unsupported
+for its indexed attention, and only the layer's call sees a copy of its config that asks for flash attention 2. A
+batch with boundaries that is longer than the budget is refused, since the indexer's selection needs a mask.
 """
 
+import contextlib
+import copy
 import functools
 import inspect
 import sys
-from typing import Callable
+from typing import Callable, Optional
 
 import torch
 import torch.nn as nn
@@ -146,10 +155,39 @@ def _mask_from_selection(config, topk_indices, query_states, kv_length):
     return topk_indices.mask
 
 
+@contextlib.contextmanager
+def _replaced(target, **values):
+    """Sets attributes of target (an object or a Python module) within the block, and restores them after it."""
+    missing = object()
+    originals = {name: vars(target).get(name, missing) for name in values}
+    try:
+        for name, value in values.items():
+            setattr(target, name, value)
+        yield
+    finally:
+        for name, original in originals.items():
+            if original is missing:
+                vars(target).pop(name, None)
+            else:
+                setattr(target, name, original)
+
+
+def _flash_attention_config(config):
+    """
+    A copy of an attention layer's config that asks for flash attention 2. It sets _attn_implementation_internal on
+    the copy directly, since the _attn_implementation setter would also set it on the sub-configs, which the copy
+    shares with config.
+    """
+    flash = copy.copy(config)
+    flash._attn_implementation_internal = "flash_attention_2"
+    return flash
+
+
 def _short_prompt_forward(attention: nn.Module, module_name: str, method: Callable) -> Callable:
     """
-    Wraps an indexed attention layer's forward so that a batch within its indexer's budget skips the indexer (see the
-    module's docstring), and any other batch runs as before.
+    Wraps an indexed attention layer's forward so that a batch within its indexer's budget skips the indexer, with
+    flash attention 2 when it comes with the prompts' boundaries (see the module's docstring), and any other batch
+    runs as before.
     """
     budget = attention.indexer.token_budget
     signature = inspect.signature(method)
@@ -159,25 +197,44 @@ def _short_prompt_forward(attention: nn.Module, module_name: str, method: Callab
         bound = signature.bind(*args, **kwargs)
         batch, length = bound.arguments["hidden_states"].shape[:2]
         counts = bound.arguments.get("attention_mask")
-        cache = bound.arguments.get("cache", bound.arguments.get("kwargs", {}).get("past_key_values"))
+        extra = bound.arguments.get("kwargs", {})
+        cache = bound.arguments.get("cache", extra.get("past_key_values"))
+        indexer = attention.indexer
+        if extra.get("cu_seq_lens_q") is not None:
+            if length > budget or cache is not None:
+                raise ValueError(
+                    f"Indexed attention takes the prompts' boundaries (seq_lens) only for batches of at most its "
+                    f"indexer's budget ({budget} tokens) and no cache, and this batch has {length} tokens"
+                    f"{' and a cache' if cache is not None else ''}. Longer batches need a mask."
+                )
+            # Flash attention 2 reads the boundaries, and a flash attention config makes the layer build no mask
+            with _replaced(indexer, forward=lambda *_, **__: None), \
+                    _replaced(attention, config=_flash_attention_config(attention.config)):
+                return method(*args, **kwargs)
         if length > budget or cache is not None or counts is None:
             return method(*args, **kwargs)
         mask = prompt_key_mask(counts, batch, length)
-        module = sys.modules[module_name]
-        indexer = attention.indexer
-        builder, indexer_forward = module.build_attention_mask_from_topk, indexer.__dict__.get("forward")
-        indexer.forward = lambda *_, **__: _PromptSelection(mask)
-        module.build_attention_mask_from_topk = _mask_from_selection
-        try:
+        with _replaced(indexer, forward=lambda *_, **__: _PromptSelection(mask)), \
+                _replaced(sys.modules[module_name], build_attention_mask_from_topk=_mask_from_selection):
             return method(*args, **kwargs)
-        finally:
-            module.build_attention_mask_from_topk = builder
-            if indexer_forward is None:
-                del indexer.forward
-            else:
-                indexer.forward = indexer_forward
 
+    forward.short_prompt_budget = budget
     return forward
+
+
+def short_prompt_budget(backbone: nn.Module) -> Optional[int]:
+    """
+    The largest padded length for which every indexed attention layer of backbone skips its indexer (the smallest of
+    their budgets), or None if any of its indexed attention layers lacks the short-prompt path, or it has none.
+    """
+    budgets = [
+        getattr(vars(module).get("forward"), "short_prompt_budget", None)
+        for module in backbone.modules()
+        if isinstance(getattr(module, "indexer", None), nn.Module) and is_indexer(module.indexer)
+    ]
+    if not budgets or None in budgets:
+        return None
+    return min(budgets)
 
 
 def install_short_prompt_attention(backbone: nn.Module) -> int:

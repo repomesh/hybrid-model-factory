@@ -468,10 +468,11 @@ class DecisionModelTeacher:
         max_len: Prompts longer than this many tokens get no teacher. Defaults to None (no limit).
         dtype: The model's dtype. Defaults to bfloat16 on GPU and float32 on CPU.
         attn_implementation: The backbone's attention implementation. Defaults to transformers' default, and
-            to flash_attention_2 with cuda_graphs.
+            with cuda_graphs to flash_attention_2, except for a backbone with indexed attention (Qwen4's), which
+            keeps transformers' default (see eval/decision/graphs.py).
         cuda_graphs: Whether to answer through CUDA graphs (see eval/decision/graphs.py), which makes small
-            batches several times faster on a GPU. It needs a stock backbone with flash attention. Defaults
-            to False.
+            batches several times faster on a GPU. It needs a stock backbone with flash attention, or a
+            bidirectional Qwen4. Defaults to False.
     """
 
     def __init__(
@@ -495,7 +496,11 @@ class DecisionModelTeacher:
         self.device = device
         self.tokenizer = AutoTokenizer.from_pretrained(model_name_or_path)
         if cuda_graphs and attn_implementation is None:
-            attn_implementation = "flash_attention_2"
+            from transformers import AutoConfig
+
+            from ..eval.decision.graphs import attention_for_graphs
+
+            attn_implementation = attention_for_graphs(AutoConfig.from_pretrained(model_name_or_path))
         attention = {"attn_implementation": attn_implementation} if attn_implementation is not None else {}
         model = AutoModel.from_pretrained(model_name_or_path, dtype=dtype or _default_dtype(device), **attention)
         if adapter_name_or_path is not None:

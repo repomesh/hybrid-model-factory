@@ -33,7 +33,10 @@ Given each prompt's length (seq_lens), a stock backbone with flash attention run
 Its attention layers get each prompt's boundaries instead (see varlen_kwargs), computed from the lengths
 on the GPU, and its recurrent layers (Qwen3.5's Gated DeltaNet) read the right-padded prompts as they
 are. Building a padding mask, and transformers' checks of the mask, read values back from the GPU and
-make the CPU wait for it, which a CUDA graph cannot record. This path needs no such reads.
+make the CPU wait for it, which a CUDA graph cannot record. This path needs no such reads. A backbone
+with indexed attention (Qwen4's) takes it with bidirectional attention only, for batches within its
+indexers' budget, which its attention layers then run with flash attention 2 (see indexed_attention.py).
+Its per-layer n-gram embedding reads the right-padded prompts as they are, as the recurrent layers do.
 
 With sequence parallelism, every rank of a sequence parallel group is given the same batch. Each
 rank runs the backbone on its zig-zag chunks of the prompts (see zigzag_local), and then gathers the
@@ -67,7 +70,7 @@ from hmf.model.model_utils.allgather_sp_helper import ZigZagGatherScatter, get_z
 
 from .configuration_decision import DecisionConfig
 from .cpu_tables import freeze_ngram_tables, ignore_ngram_tables_in_ddp, keep_ngram_tables_on_cpu
-from .indexed_attention import install_bidirectional_indexing, install_short_prompt_attention
+from .indexed_attention import install_bidirectional_indexing, install_short_prompt_attention, short_prompt_budget
 
 
 # A large negative value rather than -inf for masked logits, which keeps the softmax finite even if a
@@ -139,7 +142,11 @@ def varlen_kwargs(seq_lens: torch.Tensor, seq_len: int) -> dict:
     bounds = torch.stack([starts, starts + seq_lens.to(torch.int32)], dim=1).flatten()
     end = torch.full((1,), batch * seq_len, device=seq_lens.device, dtype=torch.int32)
     cu_seq_lens = torch.cat([bounds, end])
-    return dict(zip(VARLEN_KWARGS, (cu_seq_lens, cu_seq_lens, seq_len, seq_len)))
+    # The longest sequence's length is only an upper bound for flash attention. Given 1, and more query heads than
+    # key-value heads, flash attention takes every sequence to be one token long, which the empty padding sequences
+    # are not
+    max_length = max(seq_len, 2)
+    return dict(zip(VARLEN_KWARGS, (cu_seq_lens, cu_seq_lens, max_length, max_length)))
 
 
 def _router_forward_keeping_topk_weights(self: nn.Module, hidden_states: torch.Tensor) -> tuple:
@@ -858,7 +865,7 @@ class DecisionModel(PreTrainedModel):
                 "strands_chat prompt format)."
             )
         if seq_lens is not None:
-            self._check_varlen()
+            self._check_varlen(input_ids.size(1))
             outputs = self.model(
                 input_ids=input_ids,
                 attention_mask=None,
@@ -914,28 +921,75 @@ class DecisionModel(PreTrainedModel):
             hidden_states = ZigZagGatherScatter.apply(hidden_states, group, sp_rank, sp_size, 2 * sp_size)
         return self._head_outputs(hidden_states, opt_idx, answer_idx)
 
-    def _check_varlen(self) -> None:
+    def varlen_max_length(self) -> Optional[int]:
         """
-        Raises if the model cannot run from prompt lengths (seq_lens) instead of a mask, and the first time
-        it can, keeps the prompts' boundaries away from its recurrent layers (see _drop_varlen_kwargs).
+        The longest padded batch that can run from prompt lengths (seq_lens), or None if batches of any length can.
+        A backbone with indexed attention (Qwen4's) takes seq_lens only for batches within its indexers' budget.
+        Raises if the model cannot run from prompt lengths at all (see _check_varlen).
+        """
+        self._check_varlen()
+        if "indexed_attention" in (getattr(self.model.config, "layer_types", None) or []):
+            return short_prompt_budget(self.model)
+        return None
+
+    def _check_varlen(self, length: Optional[int] = None) -> None:
+        """
+        Raises if the model cannot run from prompt lengths (seq_lens) instead of a mask, for a batch of the given
+        padded length if one is given, and the first time it can, keeps the prompts' boundaries away from its
+        recurrent layers and its per-layer n-gram embedding (see _drop_varlen_kwargs).
         """
         if self.config.decision_attention == "prefix_bidir":
             raise ValueError(
                 "decision_attention='prefix_bidir' cannot run from prompt lengths (seq_lens), nor through CUDA graphs, "
                 "since it needs a mask and SDPA or eager attention."
             )
-        attn_implementation = getattr(self.model.config, "_attn_implementation", None) or ""
-        if not self.pass_attention_mask or not attn_implementation.startswith("flash_attention"):
-            raise ValueError(
-                f"seq_lens needs a stock Hugging Face backbone with flash attention, and {type(self.model).__name__} "
-                f"uses {attn_implementation or 'no attention implementation'}."
-            )
+        layer_types = set(getattr(self.model.config, "layer_types", None) or [])
+        if "indexed_attention" in layer_types:
+            # Indexed attention layers run batches within their budget with flash attention 2 (indexed_attention.py)
+            from transformers.utils import is_flash_attn_2_available
+
+            budget = short_prompt_budget(self.model)
+            if budget is None:
+                raise ValueError(
+                    "With indexed attention (Qwen4's), seq_lens and CUDA graphs need decision_attention: "
+                    "bidirectional, which runs batches within the indexers' budget with flash attention 2. Causal "
+                    "attention needs the indexers' selection and a mask."
+                )
+            other = layer_types - {"indexed_attention", "linear_attention"}
+            if other:
+                raise ValueError(
+                    f"With indexed attention, seq_lens supports backbones whose other layers are linear attention "
+                    f"only, and this one also has layer types {sorted(other)}."
+                )
+            if not is_flash_attn_2_available():
+                raise ValueError(
+                    "With indexed attention, seq_lens runs the attention layers with flash attention 2, which needs "
+                    "the flash_attn package and a GPU."
+                )
+            if self.model.dtype not in (torch.bfloat16, torch.float16):
+                raise ValueError(
+                    f"With indexed attention, seq_lens runs the attention layers with flash attention 2, which needs "
+                    f"a model in bfloat16 or float16, and this one is in {self.model.dtype}."
+                )
+            if length is not None and length > budget:
+                raise ValueError(
+                    f"With indexed attention, seq_lens takes batches of at most the indexers' budget ({budget} "
+                    f"tokens), and this batch has {length}. Longer batches need a mask."
+                )
+        else:
+            attn_implementation = getattr(self.model.config, "_attn_implementation", None) or ""
+            if not self.pass_attention_mask or not attn_implementation.startswith("flash_attention"):
+                raise ValueError(
+                    f"seq_lens needs a stock Hugging Face backbone with flash attention, and "
+                    f"{type(self.model).__name__} uses {attn_implementation or 'no attention implementation'}."
+                )
         if self.sequence_parallel_group is not None:
             raise ValueError("seq_lens does not support sequence parallelism.")
         if not getattr(self, "_varlen_hooks_added", False):
             for layer in getattr(self.model, "layers", []):
-                if getattr(layer, "linear_attn", None) is not None:
-                    layer.linear_attn.register_forward_pre_hook(_drop_varlen_kwargs, with_kwargs=True)
+                for name in ("linear_attn", "ple"):
+                    if getattr(layer, name, None) is not None:
+                        getattr(layer, name).register_forward_pre_hook(_drop_varlen_kwargs, with_kwargs=True)
             self._varlen_hooks_added = True
 
     def _head_outputs(
