@@ -65,7 +65,7 @@ from hmf.model.model_utils.allgather_sp_helper import ZigZagGatherScatter, get_z
 
 from .configuration_decision import DecisionConfig
 from .cpu_tables import freeze_ngram_tables, ignore_ngram_tables_in_ddp, keep_ngram_tables_on_cpu
-from .indexed_attention import install_bidirectional_indexing
+from .indexed_attention import install_bidirectional_indexing, install_short_prompt_attention
 
 
 # A large negative value rather than -inf for masked logits, which keeps the softmax finite even if a
@@ -582,6 +582,8 @@ class DecisionModel(PreTrainedModel):
                 raise ValueError("decision_attention='prefix_bidir' does not support indexed attention layers.")
             if config.decision_attention == "bidirectional":
                 install_bidirectional_indexing(self.model, config.decision_indexed_attention)
+                # Batches within the indexers' budget attend to the whole prompt, so they skip the indexers
+                install_short_prompt_attention(self.model)
         # N-gram embedding tables (Qwen4's) kept in CPU memory (see cpu_tables.py)
         if getattr(config, "decision_ngram_device", None) == "cpu":
             from transformers.integrations.deepspeed import is_deepspeed_zero3_enabled

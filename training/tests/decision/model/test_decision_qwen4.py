@@ -26,7 +26,11 @@ import hmf.model.hybrid_zoo.models.model_register  # noqa: F401  # Registers hyb
 from hmf.data.decision_prompt import StrandsPromptFormat
 from hmf.data.decision_teachers import DecisionTeacherPrompt
 from hmf.model.hybrid_zoo.models.decision.configuration_decision import DecisionConfig
-from hmf.model.hybrid_zoo.models.decision.indexed_attention import bidirectional_compression_indices, is_indexer
+from hmf.model.hybrid_zoo.models.decision.indexed_attention import (
+    bidirectional_compression_indices,
+    is_indexer,
+    prompt_key_mask,
+)
 from hmf.priming.decision_init import DecisionInitConfig, init_decision_model
 
 
@@ -330,6 +334,160 @@ def test_gradient_checkpointing_recomputes_the_bidirectional_selection(converted
     assert grads[0].keys() == grads[1].keys()
     for name in grads[0]:
         torch.testing.assert_close(grads[1][name], grads[0][name], rtol=1e-4, atol=1e-6, msg=name)
+
+
+def _attentions(model) -> list:
+    """The indexed attention layers of a model: the modules with an indexer."""
+    return [m for m in model.modules() if isinstance(getattr(m, "indexer", None), torch.nn.Module)
+            and is_indexer(m.indexer)]
+
+
+def _without_short_path(model):
+    """The model with its attention layers' short-prompt path removed, so that every batch runs the indexers."""
+    for attention in _attentions(model):
+        del attention.forward
+    return model
+
+
+def _count_indexer_runs(model) -> list:
+    """A counter of how often an indexer really scores, which its projection does and a skipped indexer does not."""
+    count = [0]
+    for attention in _attentions(model):
+        attention.indexer.index_qk_proj.register_forward_hook(lambda *_: count.__setitem__(0, count[0] + 1))
+    return count
+
+
+def _padded_batch(rows) -> dict:
+    length = max(len(e.input_ids) for e in rows)
+    return {
+        "input_ids": torch.tensor([e.input_ids + [1] * (length - len(e.input_ids)) for e in rows], device=DEVICE),
+        "attention_mask": torch.tensor([[1] * len(e.input_ids) + [0] * (length - len(e.input_ids)) for e in rows],
+                                       device=DEVICE),
+        "opt_idx": torch.tensor([e.opt_idx for e in rows], device=DEVICE),
+        "answer_idx": torch.tensor([e.answer_idx for e in rows], device=DEVICE),
+    }
+
+
+@pytest.mark.parametrize("attention, mode, installed", [("causal", "sparse", False), ("bidirectional", "sparse", True),
+                                                        ("bidirectional", "dense", True)])
+def test_only_bidirectional_attention_gets_the_short_prompt_path(converted, attention, mode, installed):
+    model = _load(converted, attention, mode)
+    attentions = _attentions(model)
+    assert attentions and all(("forward" in vars(a)) == installed for a in attentions)
+
+
+def test_a_causal_model_runs_its_indexers_on_short_prompts(converted):
+    encoded = _encoded(converted)
+    model = _load(converted, "causal", budget=2 * len(encoded.input_ids))
+    runs = _count_indexer_runs(model)
+    with torch.no_grad():
+        model(**_inputs(encoded))
+    assert runs[0] == len(_attentions(model))
+
+
+@pytest.mark.parametrize("mode", ["sparse", "dense"])
+@pytest.mark.parametrize("padded", [False, True])
+def test_within_the_budget_the_short_path_answers_exactly_as_the_indexers_do(converted, mode, padded):
+    rows = [_encoded(converted), _encoded(converted, SHORT_ROW)]
+    batch = _padded_batch(rows) if padded else _inputs(rows[0])
+    budget = 2 * len(rows[0].input_ids)  # a multiple of the compression ratio, larger than both prompts
+    short = _load(converted, "bidirectional", mode, budget)
+    full = _without_short_path(_load(converted, "bidirectional", mode, budget))
+    short_runs, full_runs = _count_indexer_runs(short), _count_indexer_runs(full)
+    with torch.no_grad():
+        got, expected = short(**batch).log_probs, full(**batch).log_probs
+    # The same mask and the same attention computation, so the answers are bitwise equal
+    torch.testing.assert_close(got, expected, rtol=0, atol=0)
+    assert short_runs[0] == 0 and full_runs[0] == len(_attentions(full))
+
+
+def test_beyond_the_budget_the_indexers_run_and_the_answers_are_unchanged(converted):
+    encoded = _encoded(converted)
+    short, full = _load(converted, "bidirectional", "sparse"), _without_short_path(_load(converted, "bidirectional"))
+    assert len(encoded.input_ids) > short.config.text_config.indexer_budget
+    runs = _count_indexer_runs(short)
+    with torch.no_grad():
+        got, expected = short(**_inputs(encoded)).log_probs, full(**_inputs(encoded)).log_probs
+    torch.testing.assert_close(got, expected, rtol=0, atol=0)
+    assert runs[0] == len(_attentions(short))
+
+
+@pytest.mark.parametrize("over", [0, 1])
+def test_the_indexers_are_skipped_up_to_exactly_the_budget(converted, over):
+    budget = 16
+    model = _load(converted, "bidirectional", "sparse", budget)
+    reference = _without_short_path(_load(converted, "bidirectional", "sparse", budget))
+    runs = _count_indexer_runs(model)
+    generator = torch.Generator().manual_seed(SEED)
+    ids = torch.randint(2, 30, (2, budget + over), generator=generator).to(DEVICE)
+    mask = torch.ones_like(ids)
+    mask[1, -3:] = 0  # the second prompt is padded
+    with torch.no_grad():
+        got = model._bidirectional_backbone(ids, mask, None).last_hidden_state
+        expected = reference._bidirectional_backbone(ids, mask, None).last_hidden_state
+    torch.testing.assert_close(got, expected, rtol=0, atol=0)
+    assert runs[0] == (0 if over == 0 else len(_attentions(model)))
+
+
+def test_the_short_path_restores_the_backbone_after_each_call_even_when_it_fails(converted):
+    import sys
+
+    encoded = _encoded(converted)
+    model = _load(converted, "bidirectional", "sparse", 2 * len(encoded.input_ids))
+    attention = _attentions(model)[0]
+    module = sys.modules[type(attention).__module__]
+    builder, indexer_forward = module.build_attention_mask_from_topk, vars(attention.indexer)["forward"]
+    with torch.no_grad():
+        model(**_inputs(encoded))
+    assert module.build_attention_mask_from_topk is builder and vars(attention.indexer)["forward"] is indexer_forward
+
+    def fail(*_):
+        raise RuntimeError("the attention failed")
+
+    hook = attention.o_proj.register_forward_pre_hook(fail)
+    with pytest.raises(RuntimeError, match="the attention failed"), torch.no_grad():
+        model(**_inputs(encoded))
+    hook.remove()
+    assert module.build_attention_mask_from_topk is builder and vars(attention.indexer)["forward"] is indexer_forward
+
+
+def test_gradient_checkpointing_with_the_short_path_gives_the_indexers_gradients(converted):
+    import torch.nn.functional as F
+
+    encoded = _encoded(converted)
+    budget = 2 * len(encoded.input_ids)
+    grads = []
+    for short, checkpointing in ((False, False), (True, False), (True, True)):
+        model = _load(converted, "bidirectional", "sparse", budget).train()
+        if not short:
+            _without_short_path(model)
+        model.config.text_config.use_cache = False
+        if checkpointing:
+            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        torch.manual_seed(SEED)  # the same dropout in every run (checkpointing replays the random state)
+        F.nll_loss(model(**_inputs(encoded)).log_probs, torch.tensor([0], device=DEVICE)).backward()
+        grads.append({name: param.grad.clone() for name, param in model.named_parameters() if param.grad is not None})
+    for other in grads[1:]:
+        assert other.keys() == grads[0].keys()
+        for name in grads[0]:
+            torch.testing.assert_close(other[name], grads[0][name], rtol=1e-4, atol=1e-6, msg=name)
+
+
+def test_the_short_prompt_mask_shows_every_query_its_prompt_and_no_padding():
+    # Cumulative counts of valid tokens for a prompt of 5 tokens and one of 3 tokens padded to 5
+    counts = torch.tensor([[0, 1, 2, 3, 4, 5], [0, 1, 2, 3, 3, 3]])
+    mask = prompt_key_mask(counts, batch=2, length=5)
+    assert mask.shape == (2, 1, 5, 5) and mask.dtype == torch.bool and mask.is_contiguous()
+    assert mask[0].all()
+    # Every query of the padded prompt, its padding queries included, sees its 3 tokens and not the padding
+    assert mask[1, 0, :, :3].all() and not mask[1, 0, :, 3:].any()
+    # Counts shared by the batch, as a backbone gives them when nothing is padded
+    assert prompt_key_mask(torch.arange(6), batch=3, length=5).all()
+
+
+def test_the_short_prompt_mask_refuses_packed_sequences():
+    with pytest.raises(ValueError, match="packed sequences"):
+        prompt_key_mask(torch.tensor([[0, 1, 3, 4]]), batch=1, length=3)
 
 
 def test_decision_init_saves_the_indexed_attention_mode(source_dir):

@@ -20,9 +20,17 @@ that no row of the attention is empty. Packed sequences are not supported.
 The non-causal selection replaces the backbone's select_compression_indices during each indexer's own forward
 (install_bidirectional_indexing), not around the whole model's forward, so that gradient checkpointing, which runs
 a layer's forward again during the backward pass, recomputes the same selection.
+
+Within the budget, both modes select every token of the prompt, so the indexer's scores change nothing. For a batch
+whose padded length is at most the budget, which the batch's shape tells without reading anything from the GPU,
+bidirectional attention therefore skips the indexer (install_short_prompt_attention): the attention runs on the mask
+in which every query sees its prompt's tokens, the mask the selection would have given, with the same attention
+computation. Longer batches, and calls with a cache, run the indexer as above. Only bidirectional attention takes this
+path; causal attention is left as the backbone has it.
 """
 
 import functools
+import inspect
 import sys
 from typing import Callable
 
@@ -66,8 +74,7 @@ def bidirectional_compression_indices(
     """
     attention_mask = torch.atleast_2d(attention_mask)
     counts = attention_mask[:, -(scores.shape[-2] + 1) :]
-    if (counts.diff(dim=1) > 1).any():
-        raise ValueError("Bidirectional indexed attention does not support packed sequences.")
+    _refuse_packed_sequences(counts)
     # The number of valid tokens of each prompt; ranks below it are its tokens, whatever the padding
     total = counts[:, -1:].unsqueeze(-1)
 
@@ -94,6 +101,107 @@ def bidirectional_compression_indices(
     # Convert valid-token ranks into positions, as the backbone's selection does
     positions = torch.searchsorted(attention_mask, indices.flatten(1), right=True, out_int32=True).reshape_as(indices)
     return torch.where(indices >= 0, positions - 1 + attention_mask[0, 0], -1)
+
+
+def _refuse_packed_sequences(counts: torch.Tensor) -> None:
+    """
+    Raises if the cumulative counts of valid tokens show packed sequences. The check reads the GPU, so it is skipped
+    while a CUDA graph is being recorded, which it would otherwise break.
+    """
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return
+    if (counts.diff(dim=1) > 1).any():
+        raise ValueError("Bidirectional indexed attention does not support packed sequences.")
+
+
+def prompt_key_mask(attention_mask: torch.Tensor, batch: int, length: int) -> torch.Tensor:
+    """
+    The attention mask in which every query, padding included, sees every token of its prompt and no padding, which
+    is what both bidirectional modes select for a prompt within the indexer's budget.
+
+    Args:
+        attention_mask: The cumulative counts of valid tokens that the backbone builds (create_compression_mask),
+            of shape [batch, tokens + 1] or [tokens + 1].
+        batch: The batch size.
+        length: The number of tokens of the batch, padding included.
+
+    Returns:
+        A boolean mask of shape [batch, 1, length, length], True where a query may attend to a key.
+    """
+    counts = torch.atleast_2d(attention_mask)[:, -(length + 1) :]
+    _refuse_packed_sequences(counts)
+    keys = counts.diff(dim=1) == 1  # a valid token adds one to the count, a padding token nothing
+    return keys[:, None, None, :].expand(batch, 1, length, length).clone()
+
+
+class _PromptSelection:
+    """What a skipped indexer returns in place of its selection: the mask the selection would have given."""
+
+    def __init__(self, mask: torch.Tensor):
+        self.mask = mask
+
+
+def _mask_from_selection(config, topk_indices, query_states, kv_length):
+    """build_attention_mask_from_topk for a skipped indexer, whose selection is already a mask."""
+    return topk_indices.mask
+
+
+def _short_prompt_forward(attention: nn.Module, module_name: str, method: Callable) -> Callable:
+    """
+    Wraps an indexed attention layer's forward so that a batch within its indexer's budget skips the indexer (see the
+    module's docstring), and any other batch runs as before.
+    """
+    budget = attention.indexer.token_budget
+    signature = inspect.signature(method)
+
+    @functools.wraps(method)
+    def forward(*args, **kwargs):
+        bound = signature.bind(*args, **kwargs)
+        batch, length = bound.arguments["hidden_states"].shape[:2]
+        counts = bound.arguments.get("attention_mask")
+        cache = bound.arguments.get("cache", bound.arguments.get("kwargs", {}).get("past_key_values"))
+        if length > budget or cache is not None or counts is None:
+            return method(*args, **kwargs)
+        mask = prompt_key_mask(counts, batch, length)
+        module = sys.modules[module_name]
+        indexer = attention.indexer
+        builder, indexer_forward = module.build_attention_mask_from_topk, indexer.__dict__.get("forward")
+        indexer.forward = lambda *_, **__: _PromptSelection(mask)
+        module.build_attention_mask_from_topk = _mask_from_selection
+        try:
+            return method(*args, **kwargs)
+        finally:
+            module.build_attention_mask_from_topk = builder
+            if indexer_forward is None:
+                del indexer.forward
+            else:
+                indexer.forward = indexer_forward
+
+    return forward
+
+
+def install_short_prompt_attention(backbone: nn.Module) -> int:
+    """
+    Makes every indexed attention layer of backbone skip its indexer for batches within the indexer's budget, as
+    bidirectional attention allows (see the module's docstring), and returns the number of layers changed. It is for
+    bidirectional attention only: a causal model's selection within the budget is not the whole prompt.
+
+    Args:
+        backbone: The decision model's backbone, whose indexers install_bidirectional_indexing has made bidirectional.
+
+    Returns:
+        The number of attention layers changed.
+    """
+    count = 0
+    for module in backbone.modules():
+        indexer = getattr(module, "indexer", None)
+        if isinstance(indexer, nn.Module) and is_indexer(indexer):
+            module_name = type(module).__module__
+            if not hasattr(sys.modules[module_name], "build_attention_mask_from_topk"):
+                raise ValueError(f"{module_name} has no build_attention_mask_from_topk to skip the indexer with.")
+            module.forward = _short_prompt_forward(module, module_name, module.forward)
+            count += 1
+    return count
 
 
 def _swapped(module_name: str, name: str, replacement: Callable, method: Callable) -> Callable:
