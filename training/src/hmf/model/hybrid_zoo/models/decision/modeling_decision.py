@@ -46,7 +46,9 @@ with, by lowering num_experts_per_tok in its config. Transformers' routers then 
 experts they keep to sum to 1, which scales them up. With moe_topk_renormalize: false in the backbone's config, the
 routers instead divide by the sum of the top moe_topk_norm_k weights (8 by default, the number Qwen3.5's and
 Qwen3.6's mixtures of experts are trained with), so that each kept expert has exactly the weight it has at
-moe_topk_norm_k experts (see keep_topk_weights).
+moe_topk_norm_k experts (see keep_topk_weights). This covers both kinds of router in transformers: softmax routers
+(Qwen's) and sigmoid routers with a bias that only chooses the experts and a scale on their weights (DeepSeek-V3's,
+which MiniCPM5's mixture of experts uses), for which moe_topk_norm_k must be given (16 for MiniCPM5).
 """
 
 import contextlib
@@ -158,31 +160,81 @@ def _router_forward_keeping_topk_weights(self: nn.Module, hidden_states: torch.T
     return logits, weights.to(logits.dtype), top_indices[:, : self.top_k]
 
 
-def keep_topk_weights(backbone: nn.Module, norm_k: int) -> int:
+def _sigmoid_router_forward_keeping_topk_weights(self: nn.Module, hidden_states: torch.Tensor) -> tuple:
+    """
+    The forward pass of a transformers sigmoid TopK router (DeepSeek-V3's, as MiniCPM5's mixture of experts has it)
+    that weights its top_k experts by their scores divided by the sum of the top norm_k scores, rather than by the
+    sum of the top_k ones (see keep_topk_weights). As in transformers' router, the experts are chosen by their sigmoid
+    scores plus e_score_correction_bias, within the best topk_group of num_group groups, the weights are the scores
+    without the bias, normalized if norm_topk_prob, and scaled by routed_scaling_factor, all in float32. At norm_k
+    active experts it runs transformers' own steps, so that it returns exactly what transformers' router returns.
+    """
+    hidden_states = hidden_states.view(-1, self.hidden_dim)
+    with torch.autocast(device_type=hidden_states.device.type, enabled=False):
+        logits = F.linear(hidden_states.type(torch.float32), self.weight.type(torch.float32))
+    scores = logits.sigmoid()
+    choice = scores + self.e_score_correction_bias
+    group_scores = choice.view(-1, self.num_group, self.num_experts // self.num_group).topk(2, dim=-1)[0].sum(dim=-1)
+    group_idx = torch.topk(group_scores, k=self.topk_group, dim=-1, sorted=False)[1]
+    group_mask = torch.zeros_like(group_scores)
+    group_mask.scatter_(1, group_idx, 1)
+    per_group = self.num_experts // self.num_group
+    score_mask = group_mask.unsqueeze(-1).expand(-1, self.num_group, per_group).reshape(-1, self.num_experts)
+    choice = choice.masked_fill(~score_mask.bool(), float("-inf"))
+    if self.top_k == self.norm_k:
+        top_indices = torch.topk(choice, k=self.top_k, dim=-1, sorted=False)[1]
+        weights = scores.gather(1, top_indices)
+        if self.norm_topk_prob:
+            weights /= weights.sum(dim=-1, keepdim=True) + 1e-20
+    else:
+        ranked = torch.topk(choice, k=max(self.top_k, self.norm_k), dim=-1)[1]  # best first
+        top_indices = ranked[:, : self.top_k]
+        weights = scores.gather(1, top_indices)
+        if self.norm_topk_prob:
+            weights /= scores.gather(1, ranked[:, : self.norm_k]).sum(dim=-1, keepdim=True) + 1e-20
+    return logits, weights * self.routed_scaling_factor, top_indices
+
+
+SIGMOID_ROUTER_ATTRIBUTES = ("top_k", "hidden_dim", "weight", "e_score_correction_bias", "num_experts", "num_group",
+                             "topk_group", "norm_topk_prob", "routed_scaling_factor")
+
+
+def keep_topk_weights(backbone: nn.Module, norm_k: Optional[int]) -> int:
     """
     Makes every TopK router of a mixture-of-experts backbone give its active experts the weights they would have
     among the top norm_k experts, instead of renormalizing them to sum to 1. With fewer active experts than norm_k,
     the experts kept then contribute exactly as they do at norm_k, and the ones left out contribute nothing. With
-    norm_k active experts, the routers behave exactly as transformers' do.
+    norm_k active experts, the routers behave exactly as transformers' do. Softmax routers (Qwen's) and sigmoid routers
+    with a bias (DeepSeek-V3's, as in MiniCPM5) are both supported.
 
     Args:
-        backbone: The backbone, whose routers are modules named *TopKRouter, with top_k, hidden_dim, and weight.
-        norm_k: The number of top experts whose weights sum to 1, which is the number the model was trained with.
+        backbone: The backbone, whose routers are modules named *TopKRouter or *TopkRouter, with top_k, hidden_dim,
+            and weight (and, for sigmoid routers, the attributes in SIGMOID_ROUTER_ATTRIBUTES).
+        norm_k: The number of top experts whose weights sum to 1, which is the number the model was trained with, or
+            None for 8, Qwen3.5's and Qwen3.6's, which only softmax routers may default to.
 
     Returns:
         The number of routers changed.
     """
-    routers = [m for m in backbone.modules() if type(m).__name__.endswith("TopKRouter")]
+    routers = [m for m in backbone.modules() if type(m).__name__.lower().endswith("topkrouter")]
     if not routers:
         raise ValueError(f"moe_topk_renormalize is false, but {type(backbone).__name__} has no TopK routers.")
     for router in routers:
-        missing = [name for name in ("top_k", "hidden_dim", "weight") if not hasattr(router, name)]
+        sigmoid = hasattr(router, "e_score_correction_bias")
+        required = SIGMOID_ROUTER_ATTRIBUTES if sigmoid else ("top_k", "hidden_dim", "weight")
+        missing = [name for name in required if not hasattr(router, name)]
         if missing:
             raise ValueError(
                 f"{type(router).__name__} has no {', '.join(missing)}, so it cannot keep its top-k weights."
             )
-        router.norm_k = norm_k
-        router.forward = types.MethodType(_router_forward_keeping_topk_weights, router)
+        if norm_k is None and sigmoid:
+            raise ValueError(
+                f"{type(router).__name__} is a sigmoid router, so moe_topk_renormalize: false needs moe_topk_norm_k, "
+                "the number of experts the model was trained with (16 for MiniCPM5)."
+            )
+        router.norm_k = 8 if norm_k is None else norm_k
+        forward = _sigmoid_router_forward_keeping_topk_weights if sigmoid else _router_forward_keeping_topk_weights
+        router.forward = types.MethodType(forward, router)
     return len(routers)
 
 
@@ -600,7 +652,7 @@ class DecisionModel(PreTrainedModel):
         # Set by the training workflow when sequence parallelism is enabled
         self.sequence_parallel_group = None
         if getattr(config.text_config, "moe_topk_renormalize", True) is False:
-            keep_topk_weights(self.model, getattr(config.text_config, "moe_topk_norm_k", 8))
+            keep_topk_weights(self.model, getattr(config.text_config, "moe_topk_norm_k", None))
 
         self.post_init()
 
