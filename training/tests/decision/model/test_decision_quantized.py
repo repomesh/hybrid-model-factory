@@ -1,0 +1,283 @@
+"""
+Tests for weights stored in 4 or 8 bits (models/decision/quantized.py), on tiny random Qwen4 and Qwen3.5 mixture of
+experts decision models in bfloat16. Each test quantizes a model's weights with a reference encoder written here, and
+compares the quantized model with the same model whose weights are the decoded values. The tests run on a GPU if
+there is one, else on the CPU; the graph runner's need a GPU and the flash_attn package.
+"""
+
+import pytest
+import torch
+import transformers
+
+import hmf.model.hybrid_zoo.models.model_register  # noqa: F401  # Registers decision models
+from hmf.model.hybrid_zoo.models.decision.configuration_decision import DecisionConfig
+from hmf.model.hybrid_zoo.models.decision.modeling_decision import DecisionModel
+from hmf.model.hybrid_zoo.models.decision.quantized import (
+    NF4_LEVELS,
+    dequantize_nf4,
+    install_quantized_weights,
+    is_int8_linear,
+)
+
+
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+VOCAB_SIZE = 128
+PAD = 1  # the tiny models' end-of-sequence token, which also pads
+SEED = 0
+GROUP = 8
+
+QWEN4_TEXT = dict(
+    vocab_size=VOCAB_SIZE, hidden_size=64, num_hidden_layers=4, num_attention_heads=2, num_key_value_heads=1,
+    head_dim=32, linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=8, linear_value_head_dim=8,
+    num_experts=4, num_experts_per_tok=2, moe_intermediate_size=16, shared_expert_intermediate_size=16, hc_count=2,
+    hc_lowrank=8, ple_layer_ids=[2], ple_embed_dim=32, heads_per_ngram=2, ngram_vocab_size_base=101,
+    split_ngram_parts=1, indexer_n_heads=2, indexer_kv_heads=1, indexer_head_dim=16, indexer_budget=256,
+    indexer_compress_ratio=2,
+    layer_types=["linear_attention", "linear_attention", "indexed_attention", "linear_attention"],
+    output_gate_type="sigmoid", eos_token_id=PAD, max_position_embeddings=512,
+    rope_parameters={"rope_type": "default", "rope_theta": 10000.0, "partial_rotary_factor": 0.25,
+                     "mrope_interleaved": True, "mrope_section": [2, 1, 1]},
+)
+QWEN35_TEXT = dict(
+    vocab_size=VOCAB_SIZE, hidden_size=64, num_hidden_layers=2, num_attention_heads=2, num_key_value_heads=1,
+    head_dim=32, linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=8, linear_value_head_dim=8,
+    num_experts=4, num_experts_per_tok=2, moe_intermediate_size=16, shared_expert_intermediate_size=16,
+    layer_types=["linear_attention", "full_attention"], eos_token_id=PAD, max_position_embeddings=512,
+)
+# Qwen4's int8 layers in these tests: attention, the linear-attention layers, the shared expert, and the
+# hyper-connections' projections
+INT8_LAYERS = (r"layers\.\d+\.(self_attn\.(q|k|v|o)_proj"
+               r"|linear_attn\.(in_proj_qkv|in_proj_z|in_proj_a|in_proj_b|out_proj)"
+               r"|mlp\.shared_expert\.(gate|up|down)_proj"
+               r"|(attn|mlp)_hyper_connection\.(input_mix_weight_down|input_mix_weight_up|block_inject_weight))")
+SETTINGS = {
+    "nf4": {"experts_int4": GROUP},
+    "nf4_s8": {"experts_int4": GROUP, "experts_int4_s8": True},
+    "all": {"experts_int4": GROUP, "experts_int4_s8": True, "linear_q35": {INT8_LAYERS: "int8"}, "embed_int8": True},
+}
+
+
+def _text_config(family: str, **settings):
+    if family == "qwen4":
+        if not hasattr(transformers, "Qwen4MoeForConditionalGeneration"):
+            pytest.skip(f"transformers {transformers.__version__} has no Qwen4")
+        from transformers.models.qwen4_moe.configuration_qwen4_moe import Qwen4MoeTextConfig
+
+        return Qwen4MoeTextConfig(**QWEN4_TEXT, **settings)
+    if not hasattr(transformers, "Qwen3_5MoeTextConfig"):
+        pytest.skip(f"transformers {transformers.__version__} has no Qwen3.5")
+    return transformers.Qwen3_5MoeTextConfig(**QWEN35_TEXT, **settings)
+
+
+def _model(family="qwen4", settings=None, ngram="gpu") -> DecisionModel:
+    """The tiny decision model in bfloat16, the same random weights for every call, with these settings."""
+    config = DecisionConfig(text_config=_text_config(family, **(settings or {})), decision_head_dim=16,
+                            decision_attention="bidirectional",
+                            decision_ngram_device="cpu" if ngram == "cpu" and family == "qwen4" else None)
+    torch.manual_seed(SEED)
+    return DecisionModel(config).eval().to(DEVICE, torch.bfloat16)
+
+
+def _encode_nf4(weight: torch.Tensor):
+    """Plain NF4 rounding of stacked weights [E, O, I], in groups of GROUP: the codes, two per byte, and the scales."""
+    experts, outputs, inputs = weight.shape
+    groups = weight.float().reshape(experts, outputs, inputs // GROUP, GROUP)
+    scales = groups.abs().amax(-1).clamp_min(1e-8)
+    levels = torch.tensor(NF4_LEVELS, device=weight.device)
+    codes = ((groups / scales[..., None]).unsqueeze(-1) - levels).abs().argmin(-1).reshape(experts, outputs, inputs)
+    packed = (codes[..., 0::2] | (codes[..., 1::2] << 4)).to(torch.uint8)
+    return packed, scales.to(weight.dtype)
+
+
+def _encode_scales_8bit(scales: torch.Tensor):
+    """Group scales [E, O, G'] as 8-bit codes, with each row's offset and step."""
+    low, high = scales.float().amin(-1, keepdim=True), scales.float().amax(-1, keepdim=True)
+    step = ((high - low) / 255).clamp_min(1e-12)
+    codes = ((scales.float() - low) / step).round().clamp(0, 255).to(torch.uint8)
+    return codes, torch.cat((low, step), dim=-1)
+
+
+def _encode_int8(weight: torch.Tensor):
+    """Rows in int8, with each row's scale."""
+    scales = (weight.float().abs().amax(1) / 127).clamp_min(1e-12)
+    return (weight.float() / scales[:, None]).round().clamp(-127, 127).to(torch.int8), scales.to(weight.dtype)
+
+
+@torch.no_grad()
+def _quantized_pair(family="qwen4", setting="all", ngram="gpu"):
+    """
+    The model with a setting's stored weights, filled with the reference encoder's codes of the random model's
+    weights, and the random model with the decoded weights in their place.
+    """
+    quantized, decoded = _model(family, SETTINGS[setting], ngram), _model(family, ngram=ngram)
+    reference = dict(decoded.named_modules())
+    for name, module in quantized.named_modules():
+        target = reference[name]
+        parameters = module._parameters
+        if "gate_up_proj_s" in parameters:
+            for weight in ("gate_up_proj", "down_proj"):
+                packed, scales = _encode_nf4(getattr(target, weight))
+                if weight + "_s2" in parameters:
+                    codes, offset_and_step = _encode_scales_8bit(scales)
+                    parameters[weight + "_s"].copy_(codes)
+                    parameters[weight + "_s2"].copy_(offset_and_step)
+                    # Decoded from the stored offsets and steps, which are in the model's dtype, as when it loads
+                    stored = parameters[weight + "_s2"]
+                    scales = (stored[..., :1] + codes.float() * stored[..., 1:]).to(torch.bfloat16)
+                else:
+                    parameters[weight + "_s"].copy_(scales)
+                parameters[weight].copy_(packed)
+                levels = torch.tensor(NF4_LEVELS, dtype=scales.dtype, device=scales.device)
+                getattr(target, weight).copy_(dequantize_nf4(packed, scales, levels))
+        elif "weight_s" in parameters:
+            codes, scales = _encode_int8(target.weight)
+            parameters["weight"].copy_(codes)
+            parameters["weight_s"].copy_(scales)
+            target.weight.copy_((codes.to(scales.dtype) * scales.unsqueeze(1)).to(target.weight.dtype))
+    return quantized, decoded
+
+
+def _batch(lengths, num_options, seed=SEED) -> dict:
+    """Random right-padded prompts, each with its options just before its answer marker, last."""
+    generator = torch.Generator().manual_seed(seed)
+    rows, length = len(lengths), max(lengths)
+    batch = {
+        "input_ids": torch.full((rows, length), PAD, dtype=torch.long),
+        "attention_mask": torch.zeros(rows, length, dtype=torch.long),
+        "opt_idx": torch.full((rows, max(num_options)), -1, dtype=torch.long),
+        "answer_idx": torch.tensor([n - 1 for n in lengths]),
+    }
+    for j, (n, k) in enumerate(zip(lengths, num_options)):
+        batch["input_ids"][j, :n] = torch.randint(2, VOCAB_SIZE, (n,), generator=generator)
+        batch["attention_mask"][j, :n] = 1
+        batch["opt_idx"][j, :k] = (torch.arange(k) + n - 1 - k).clamp_min(0)
+    return {name: value.to(DEVICE) for name, value in batch.items()}
+
+
+@torch.no_grad()
+def _log_probs(model, batch) -> torch.Tensor:
+    return model(**batch).log_probs.float()
+
+
+def test_nf4_codes_decode_to_their_levels_times_their_scales():
+    torch.manual_seed(SEED)
+    codes = torch.randint(0, 16, (3, 5, 16))
+    scales = torch.rand(3, 5, 16 // GROUP, dtype=torch.bfloat16) + 0.5
+    packed = (codes[..., 0::2] | (codes[..., 1::2] << 4)).to(torch.uint8)
+    levels = torch.tensor(NF4_LEVELS, dtype=torch.bfloat16)
+    expected = (levels[codes].reshape(3, 5, -1, GROUP) * scales.unsqueeze(-1)).reshape(3, 5, 16)
+    torch.testing.assert_close(dequantize_nf4(packed, scales, levels), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("family", ["qwen4", "qwen3_5"])
+@pytest.mark.parametrize("setting", list(SETTINGS))
+def test_quantized_model_answers_exactly_as_its_decoded_weights(family, setting):
+    # Every expanded weight equals its decoded value bitwise, so the two models compute the same thing
+    quantized, decoded = _quantized_pair(family, setting)
+    batch = _batch([40, 23, 9], [3, 5, 2])
+    torch.testing.assert_close(_log_probs(quantized, batch), _log_probs(decoded, batch), rtol=0, atol=0)
+
+
+def test_qwen4_with_ngram_tables_in_cpu_memory_answers_as_its_decoded_weights():
+    quantized, decoded = _quantized_pair("qwen4", "all", "cpu")
+    batch = _batch([40, 23], [3, 2])
+    torch.testing.assert_close(_log_probs(quantized, batch), _log_probs(decoded, batch), rtol=0, atol=0)
+
+
+def test_settings_change_exactly_the_modules_they_name():
+    quantized = _model("qwen4", SETTINGS["all"])
+    counts = install_quantized_weights(_model("qwen4").model, quantized.config.text_config)
+    # 4 experts modules, and per layer the int8 layers the pattern names: attention (4) or linear attention (5),
+    # the shared expert (3), and the two hyper-connections' projections (6)
+    assert counts == {"experts_int4": 4, "experts_int4_s8": 4, "linear_q35": 1 * 4 + 3 * 5 + 4 * (3 + 6),
+                      "embed_int8": 1}
+    for name, module in quantized.model.named_modules():
+        if name.endswith(("mlp.gate", "shared_expert_gate")):
+            assert module.weight.dtype == torch.bfloat16, name
+    int8 = [name for name, module in quantized.model.named_modules() if is_int8_linear(module)]
+    assert len(int8) == counts["linear_q35"]
+    assert quantized.model.get_input_embeddings().weight.dtype == torch.int8
+
+
+def test_routers_are_never_stored_in_int8():
+    quantized = _model("qwen4", {"linear_q35": {r".*": "int8"}})
+    for name, module in quantized.model.named_modules():
+        if name.endswith(("mlp.gate", "shared_expert_gate")):
+            assert not is_int8_linear(module), name
+
+
+def test_model_without_settings_is_unchanged():
+    model = _model("qwen4")
+    assert install_quantized_weights(model.model, model.config.text_config) == {
+        "experts_int4": 0, "experts_int4_s8": 0, "linear_q35": 0, "embed_int8": 0}
+    assert all(parameter.is_floating_point() for parameter in model.parameters())
+
+
+def test_unsupported_settings_are_refused():
+    with pytest.raises(ValueError, match="int8 only"):
+        _model("qwen4", {"linear_q35": {INT8_LAYERS: "nf4"}})
+    with pytest.raises(ValueError, match="needs NF4 experts"):
+        _model("qwen4", {"experts_int4_s8": True})
+
+
+def test_saved_quantized_model_reloads_its_stored_weights_and_answers_as_its_decoded_weights(tmp_path):
+    # Both models are reloaded with from_pretrained, which keeps some buffers (the rotary embedding's) in float32 where
+    # casting a built model to bfloat16 does not, so that the two are built the same way
+    from transformers import AutoModel
+
+    quantized, decoded = _quantized_pair("qwen4", "all")
+    quantized.save_pretrained(tmp_path / "quantized")
+    decoded.save_pretrained(tmp_path / "decoded")
+    def load(name):
+        return AutoModel.from_pretrained(tmp_path / name, dtype=torch.bfloat16).to(DEVICE).eval()
+
+    reloaded, reference = load("quantized"), load("decoded")
+    saved = quantized.state_dict()
+    # The codes reload in their own types, and the scales with the same values
+    for name, tensor in reloaded.state_dict().items():
+        if not tensor.is_floating_point():
+            assert tensor.dtype == saved[name].dtype, name
+        if not tensor.is_floating_point() or name.endswith(("_s", "_s2", "weight_s")):
+            torch.testing.assert_close(tensor.to(saved[name].dtype), saved[name], rtol=0, atol=0, msg=name)
+    batch = _batch([40, 23], [3, 2])
+    torch.testing.assert_close(_log_probs(reloaded, batch), _log_probs(reference, batch), rtol=0, atol=0)
+
+
+def test_hyper_connections_with_int8_projections_keep_their_forward(monkeypatch):
+    import torch.utils._triton
+
+    from hmf.model.hybrid_zoo.models.decision.hyper_connections import compile_hyper_connections
+
+    monkeypatch.setattr(torch.utils._triton, "has_triton", lambda: True)
+    quantized, _ = _quantized_pair("qwen4", "all")
+    # The layers' hyper-connections have int8 projections, so only the final one, which mixes the streams after the
+    # last layer and which the pattern does not name, is compiled
+    names = compile_hyper_connections(quantized)
+    assert len(names) == 1 and names[0].endswith("hyper_connection_mixer")
+
+
+@pytest.mark.parametrize("ngram", ["gpu", "cpu"])
+def test_graph_runner_records_a_quantized_qwen4(ngram):
+    from hmf.eval.decision.graphs import DecisionGraphRunner
+
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA graphs need a GPU")
+    pytest.importorskip("flash_attn")
+    quantized, decoded = _quantized_pair("qwen4", "all", ngram)
+    runner = DecisionGraphRunner(quantized, PAD, length_multiple=16)
+    batch = _batch([50, 23, 9], [3, 5, 2], seed=1)
+    prompts = ([row[: int(n)].tolist() for row, n in zip(batch["input_ids"], batch["attention_mask"].sum(-1))],
+               [row[row >= 0].tolist() for row in batch["opt_idx"]], batch["answer_idx"].tolist())
+    answers = runner(*prompts)
+    assert len(runner.graphs) == 1
+    expected = _log_probs(decoded, batch)
+    for j, row in enumerate(answers):
+        torch.testing.assert_close(torch.tensor(row), expected[j, : len(row)].cpu(), rtol=2e-2, atol=2e-2)
+    entry = next(iter(runner.graphs.values()))
+    torch.cuda.synchronize()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        entry.graph.replay()
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+    assert runner(*prompts) == answers

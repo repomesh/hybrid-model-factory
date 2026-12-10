@@ -71,6 +71,7 @@ from hmf.model.model_utils.allgather_sp_helper import ZigZagGatherScatter, get_z
 from .configuration_decision import DecisionConfig
 from .cpu_tables import freeze_ngram_tables, ignore_ngram_tables_in_ddp, keep_ngram_tables_on_cpu
 from .indexed_attention import install_bidirectional_indexing, install_short_prompt_attention, short_prompt_budget
+from .quantized import install_quantized_weights
 
 
 # A large negative value rather than -inf for masked logits, which keeps the softmax finite even if a
@@ -660,6 +661,8 @@ class DecisionModel(PreTrainedModel):
         self.sequence_parallel_group = None
         if getattr(config.text_config, "moe_topk_renormalize", True) is False:
             keep_topk_weights(self.model, getattr(config.text_config, "moe_topk_norm_k", None))
+        # Weights stored in 4 or 8 bits, which their modules expand as they run (see quantized.py)
+        install_quantized_weights(self.model, config.text_config)
 
         self.post_init()
 
