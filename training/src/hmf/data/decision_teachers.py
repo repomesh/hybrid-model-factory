@@ -473,6 +473,9 @@ class DecisionModelTeacher:
         cuda_graphs: Whether to answer through CUDA graphs (see eval/decision/graphs.py), which makes small
             batches several times faster on a GPU. It needs a stock backbone with flash attention, or a
             bidirectional Qwen4. Defaults to False.
+        compile_hyper_connections: Whether to compile the backbone's hyper-connections (Qwen4's) for inference,
+            which leaves a backbone without them as it is (see models/decision/hyper_connections.py). Defaults to
+            False.
     """
 
     def __init__(
@@ -487,6 +490,7 @@ class DecisionModelTeacher:
         attn_implementation: Optional[str] = None,
         cuda_graphs: bool = False,
         option_labels: str = "numbers",
+        compile_hyper_connections: bool = False,
     ):
         from transformers import AutoModel, AutoTokenizer
 
@@ -509,6 +513,10 @@ class DecisionModelTeacher:
             # Merging folds the LoRA weights into the backbone and puts the trained head in place
             model = PeftModel.from_pretrained(model, adapter_name_or_path).merge_and_unload()
         self.model = model.to(device).eval()
+        if compile_hyper_connections:
+            from ..model.hybrid_zoo.models.decision.hyper_connections import compile_hyper_connections as compile_hc
+
+            compile_hc(self.model)
         head_labels = getattr(self.model.config, "decision_option_labels", None)
         if head_labels is not None and option_labels != head_labels:
             raise ValueError(

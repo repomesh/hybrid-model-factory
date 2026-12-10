@@ -13,6 +13,7 @@ Values on the command line (key=value, e.g. jevbench.max_len=3072) override the 
     max_len, prompt_format, force_bos, option_labels, ordinal_smoothing, seed, dataset_dir: as for calibrate and
     evaluate
     cuda_graphs: whether the model answers through CUDA graphs (see graphs.py), false by default
+    compile_hyper_connections: whether the backbone's hyper-connections (Qwen4's) are compiled, false by default
     calibration: {dataset or data, split, limit, method, gate}: fitted first, and used by everything after;
         gate, optional, holds the gate settings (rule, target, params, take_options, min_count,
         use_weights; see gate.py), and the benchmarks then report what the gate takes
@@ -289,7 +290,7 @@ def run_suite(path: str, *overrides: str) -> Dict[str, Any]:
     seed = suite.get("seed", 0)
     # The model is loaded once, for calibration, the benchmarks, and JevBench
     predictor = DecisionPredictor(model, adapter, calibration=None, cuda_graphs=suite.get("cuda_graphs", False),
-                                  **options)
+                                  compile_hyper_connections=suite.get("compile_hyper_connections", False), **options)
     saved = calibration_path(model, adapter)
     if calibration_data is not None:
         section = suite["calibration"]

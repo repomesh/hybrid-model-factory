@@ -185,6 +185,9 @@ class DecisionPredictor:
         option_labels: How the options are labeled, "numbers" or "letters" (decision_option_labels in
             training). Defaults to "auto", the model's own, else the labels its head reads.
         dtype: The model's dtype. Defaults to bfloat16 on GPU and float32 on CPU.
+        compile_hyper_connections: Whether to compile the backbone's hyper-connections (Qwen4's) with
+            torch.compile, which makes large batches faster. A backbone without them is left as it is (see
+            models/decision/hyper_connections.py). Defaults to False.
     """
 
     def __init__(
@@ -199,6 +202,7 @@ class DecisionPredictor:
         cuda_graphs: bool = False,
         option_labels: str = AUTO,
         dtype: Optional[torch.dtype] = None,
+        compile_hyper_connections: bool = False,
     ):
         self.model_name_or_path = model_name_or_path
         self.adapter_name_or_path = adapter_name_or_path
@@ -221,6 +225,7 @@ class DecisionPredictor:
             adapter_name_or_path=adapter_name_or_path,
             cuda_graphs=cuda_graphs,
             dtype=dtype,
+            compile_hyper_connections=compile_hyper_connections,
             **self.prompt_settings,
         )
         if calibration == "auto":
