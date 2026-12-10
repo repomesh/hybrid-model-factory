@@ -18,8 +18,12 @@ are ordinary CUDA kernels, so a CUDA graph records them like any other (see eval
 pass, which a graph runner's warm-up makes, compiles them.
 
 A model without hyper-connections is left as it is, and the log says how many hyper-connections were compiled. A
-hyper-connection is recognized by its parts, not by its class (is_hyper_connection), and one whose projections are not
-plain linear layers, as a quantized model's may be, keeps its own forward.
+hyper-connection is recognized by its parts, not by its class (is_hyper_connection). Its projections may be plain
+linear layers, or linear layers whose weights are stored in int8 with a scale per row (linear_q35, see quantized.py).
+Before each call of the compiled function, the int8 weights are expanded as the layers' own forward expands them, so
+they have the same bits, and every weight is passed detached from autograd. The compiled function then sees the same
+kind of tensors for both kinds of projections and shares its compiles between them, which keeps their number within
+torch.compile's limit for one function. A hyper-connection with other projections keeps its own forward.
 """
 
 import functools
@@ -30,6 +34,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from hmf.extras import logging
+
+from .quantized import expand_int8_weight, int8_linear_forward, is_int8_linear
 
 
 logger = logging.get_logger(__name__)
@@ -42,15 +48,39 @@ def is_hyper_connection(module: nn.Module) -> bool:
     return all(hasattr(module, name) for name in ("hc_norm", "hc_count", "hidden_size", *PROJECTIONS))
 
 
+def _compilable_projection(projection: nn.Module) -> bool:
+    """
+    Whether the compiled forward can run this projection, which must be a linear layer without a bias, with either a
+    floating-point weight and its own forward, or a weight stored in int8 and quantized.py's forward.
+    """
+    if type(projection) is not nn.Linear or projection.bias is not None:
+        return False
+    forward = vars(projection).get("forward")
+    if forward is None:
+        return projection.weight.is_floating_point()
+    return is_int8_linear(projection) and getattr(forward, "func", None) is int8_linear_forward
+
+
 def _compilable(module: nn.Module) -> bool:
     """
-    Whether the compiled function computes this hyper-connection's forward, which needs plain linear projections with
-    floating-point weights (not, for example, weights stored in int8, see quantized.py).
+    Whether the compiled function computes this hyper-connection's forward, which needs projections that the compiled
+    forward can run (see _compilable_projection) and an RMSNorm with a weight and an epsilon.
     """
     projections = [getattr(module, name) for name in PROJECTIONS if getattr(module, name) is not None]
-    plain = all(type(projection) is nn.Linear and projection.bias is None and projection.weight.is_floating_point()
-                and "forward" not in vars(projection) for projection in projections)
-    return plain and hasattr(module.hc_norm, "eps") and hasattr(module.hc_norm, "weight")
+    return (all(_compilable_projection(projection) for projection in projections)
+            and hasattr(module.hc_norm, "eps") and hasattr(module.hc_norm, "weight"))
+
+
+def projection_weight(projection: Optional[nn.Module], dtype: torch.dtype) -> Optional[torch.Tensor]:
+    """
+    The weight that the compiled function takes for a projection, detached from autograd, which for a weight stored
+    in int8 is its expansion in dtype, the same as the layer's own forward computes (see quantized.py).
+    """
+    if projection is None:
+        return None
+    if is_int8_linear(projection):
+        return expand_int8_weight(projection, dtype)
+    return projection.weight.detach()
 
 
 def gated_residual(
@@ -108,13 +138,13 @@ def _compiled_forward(module: nn.Module, method: Callable) -> Callable:
             return method(hyper_input)
         if hyper_input.shape[-1] != width:
             raise ValueError(f"Expected {width} hyper-connection features, got {hyper_input.shape[-1]}.")
-        norm, inject = module.hc_norm, module.block_inject_weight
+        norm, dtype = module.hc_norm, hyper_input.dtype
+        weights = [projection_weight(getattr(module, name), dtype) for name in PROJECTIONS]
         # A dimension of size 1 is compiled as fixed anyway, so batch 1 may add a compile of its own
         torch._dynamo.maybe_mark_dynamic(hyper_input, 0)
         torch._dynamo.maybe_mark_dynamic(hyper_input, 1)
         return _compiled_gated_residual()(
-            hyper_input, norm.weight, norm.eps, getattr(norm, "group_size", None), module.input_mix_weight_down.weight,
-            module.input_mix_weight_up.weight, None if inject is None else inject.weight, module.hc_count,
+            hyper_input, norm.weight.detach(), norm.eps, getattr(norm, "group_size", None), *weights, module.hc_count,
         )
 
     forward.compiled_hyper_connection = True
@@ -149,8 +179,8 @@ def compile_hyper_connections(model: nn.Module) -> List[str]:
         logger.info_rank0(f"{type(model).__name__} has no hyper-connections, so none were compiled.")
     else:
         kept = len(found) - len(compiled)
+        others = f", and kept the forward of {kept} whose projections are neither plain nor int8 linear layers"
         logger.info_rank0(
-            f"Compiled {len(compiled)} of {len(found)} hyper-connections for inference"
-            f"{f', and kept the forward of {kept} whose projections are not plain linear layers' if kept else ''}."
+            f"Compiled {len(compiled)} of {len(found)} hyper-connections for inference{others if kept else ''}."
         )
     return [name for name, _ in compiled]

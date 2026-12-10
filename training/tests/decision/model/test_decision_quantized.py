@@ -265,27 +265,47 @@ def test_saved_quantized_model_reloads_its_stored_weights_and_answers_as_its_dec
     torch.testing.assert_close(_log_probs(reloaded, batch), _log_probs(reference, batch), rtol=0, atol=0)
 
 
-def test_hyper_connections_with_int8_projections_keep_their_forward(monkeypatch):
+def test_hyper_connections_with_int8_projections_are_compiled(monkeypatch):
     import torch.utils._triton
 
     from hmf.model.hybrid_zoo.models.decision.hyper_connections import compile_hyper_connections
 
     monkeypatch.setattr(torch.utils._triton, "has_triton", lambda: True)
     quantized, _ = _quantized_pair("qwen4", "all")
-    # The layers' hyper-connections have int8 projections, so only the final one, which mixes the streams after the
-    # last layer and which the pattern does not name, is compiled
+    # The layers' two hyper-connections each have int8 projections, and the final one, which mixes the streams after
+    # the last layer and which the pattern does not name, has plain ones
     names = compile_hyper_connections(quantized)
-    assert len(names) == 1 and names[0].endswith("hyper_connection_mixer")
+    assert len(names) == 2 * 4 + 1 and sum(name.endswith("hyper_connection_mixer") for name in names) == 1
 
 
 @pytest.mark.parametrize("ngram", ["gpu", "cpu"])
-def test_graph_runner_records_a_quantized_qwen4(ngram):
+def test_quantized_qwen4_with_compiled_hyper_connections_answers_as_eager(ngram):
+    from hmf.model.hybrid_zoo.models.decision.hyper_connections import compile_hyper_connections
+
+    if not torch.cuda.is_available():
+        pytest.skip("compiling the hyper-connections for a GPU needs a GPU")
+    pytest.importorskip("triton")
+    eager, _ = _quantized_pair("qwen4", "all", ngram)
+    compiled, _ = _quantized_pair("qwen4", "all", ngram)
+    assert len(compile_hyper_connections(compiled)) == 2 * 4 + 1
+    for lengths, num_options in (([40], [3]), ([50, 23, 9], [3, 5, 2]), ([300, 37], [4, 2])):
+        batch = _batch(lengths, num_options)
+        torch.testing.assert_close(_log_probs(compiled, batch), _log_probs(eager, batch), rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled_hyper_connections"])
+@pytest.mark.parametrize("ngram", ["gpu", "cpu"])
+def test_graph_runner_records_a_quantized_qwen4(ngram, compiled):
     from hmf.eval.decision.graphs import DecisionGraphRunner
+    from hmf.model.hybrid_zoo.models.decision.hyper_connections import compile_hyper_connections
 
     if not torch.cuda.is_available():
         pytest.skip("CUDA graphs need a GPU")
     pytest.importorskip("flash_attn")
     quantized, decoded = _quantized_pair("qwen4", "all", ngram)
+    if compiled:
+        pytest.importorskip("triton")
+        compile_hyper_connections(quantized)
     runner = DecisionGraphRunner(quantized, PAD, length_multiple=16)
     batch = _batch([50, 23, 9], [3, 5, 2], seed=1)
     prompts = ([row[: int(n)].tolist() for row, n in zip(batch["input_ids"], batch["attention_mask"].sum(-1))],

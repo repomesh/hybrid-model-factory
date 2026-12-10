@@ -259,28 +259,35 @@ def _triton_available() -> bool:
     return has_triton()
 
 
-def _expands_in_one_kernel(codes: torch.Tensor, scales: torch.Tensor, x: torch.Tensor) -> bool:
+def _expands_in_one_kernel(codes: torch.Tensor, scales: torch.Tensor, dtype: torch.dtype) -> bool:
     """
     Whether int8_kernels.expand_int8 gives this layer's expanded weight with the same bits as PyTorch, which it does
-    on a GPU with Triton, for bfloat16 inputs and scales in bfloat16 or float32 (see int8_kernels.py).
+    on a GPU with Triton, for a bfloat16 weight from scales in bfloat16 or float32 (see int8_kernels.py).
     """
-    return (codes.is_cuda and x.dtype == torch.bfloat16 and scales.dtype in (torch.bfloat16, torch.float32)
+    return (codes.is_cuda and dtype == torch.bfloat16 and scales.dtype in (torch.bfloat16, torch.float32)
             and _triton_available())
+
+
+def expand_int8_weight(linear: nn.Linear, dtype: torch.dtype) -> torch.Tensor:
+    """
+    The weight of a linear layer stored in int8 with a scale per output row (linear_q35), expanded to dtype as
+    bf16(code * row scale). It expands in one Triton kernel when that gives the same bits as PyTorch, and in PyTorch
+    otherwise.
+    """
+    codes, scales = linear.weight, linear.weight_s
+    if _expands_in_one_kernel(codes, scales, dtype):
+        from .int8_kernels import expand_int8
+
+        return expand_int8(codes, scales)
+    return (codes.to(scales.dtype) * scales.unsqueeze(1)).to(dtype)
 
 
 def int8_linear_forward(linear: nn.Linear, x: torch.Tensor) -> torch.Tensor:
     """
-    The forward of a linear layer whose weight is stored in int8 with a scale per output row (linear_q35). The weight
-    expands in one Triton kernel when that gives the same bits as PyTorch, and in PyTorch otherwise.
+    The forward of a linear layer whose weight is stored in int8 with a scale per output row (linear_q35), which
+    expands the weight to the input's dtype (expand_int8_weight).
     """
-    codes, scales = linear.weight, linear.weight_s
-    if _expands_in_one_kernel(codes, scales, x):
-        from .int8_kernels import expand_int8
-
-        weight = expand_int8(codes, scales)
-    else:
-        weight = (codes.to(scales.dtype) * scales.unsqueeze(1)).to(x.dtype)
-    return F.linear(x, weight, linear.bias)
+    return F.linear(x, expand_int8_weight(linear, x.dtype), linear.bias)
 
 
 def is_int8_linear(module: nn.Module) -> bool:

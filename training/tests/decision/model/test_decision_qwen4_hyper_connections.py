@@ -1,7 +1,8 @@
 """
 Tests for compiling a decision model's hyper-connections for inference (models/decision/hyper_connections.py), on a
-tiny random Qwen4 text decoder, with its n-gram tables on the GPU and in CPU memory. The checks of what the compiled
-function computes and of which models are changed run on the CPU. The others need a GPU and Triton, which
+tiny random Qwen4 text decoder, with its n-gram tables on the GPU and in CPU memory, and with the hyper-connections'
+projections as plain linear layers or stored in int8 (linear_q35). The checks of what the compiled function computes
+and of which models are changed run on the CPU. The others need a GPU and Triton, which
 torch.compile uses for its GPU kernels, and the graph runner's need the flash_attn package too.
 """
 
@@ -13,11 +14,14 @@ import hmf.model.hybrid_zoo.models.model_register  # noqa: F401  # Registers dec
 from hmf.model.hybrid_zoo.models.decision import hyper_connections
 from hmf.model.hybrid_zoo.models.decision.configuration_decision import DecisionConfig
 from hmf.model.hybrid_zoo.models.decision.hyper_connections import (
+    PROJECTIONS,
     compile_hyper_connections,
     gated_residual,
     is_hyper_connection,
+    projection_weight,
 )
 from hmf.model.hybrid_zoo.models.decision.modeling_decision import DecisionModel
+from hmf.model.hybrid_zoo.models.decision.quantized import int8_linears, is_int8_linear
 
 
 pytestmark = pytest.mark.skipif(
@@ -44,6 +48,8 @@ TEXT = dict(
 )
 # Two hyper-connections in every layer, and the one that mixes the streams after the last layer
 HYPER_CONNECTIONS = 2 * LAYERS + 1
+# The projections of every hyper-connection, three in each layer's and two in the final one, which injects nothing
+INT8_PROJECTIONS = r".*\.(" + "|".join(PROJECTIONS) + ")"
 
 
 def _config(ngram="gpu", attention="bidirectional") -> DecisionConfig:
@@ -53,9 +59,27 @@ def _config(ngram="gpu", attention="bidirectional") -> DecisionConfig:
                           decision_ngram_device="cpu" if ngram == "cpu" else None)
 
 
-def _cpu_model(ngram="gpu", dtype=torch.float32) -> DecisionModel:
+def _with_int8_projections(model: DecisionModel) -> DecisionModel:
+    """
+    The model with its hyper-connections' projections stored in int8 (linear_q35), with codes and row scales encoded
+    from their weights.
+    """
+    weights = {name: module.weight.detach().clone() for name, module in model.named_modules()
+               if name.endswith(PROJECTIONS)}
+    assert int8_linears(model, {INT8_PROJECTIONS: "int8"}) == len(weights) == 3 * 2 * LAYERS + 2
+    with torch.no_grad():
+        for name, module in model.named_modules():
+            if name in weights:
+                scales = (weights[name].float().abs().amax(1) / 127).clamp_min(1e-12)
+                module.weight.copy_((weights[name].float() / scales[:, None]).round().clamp(-127, 127))
+                module.weight_s.copy_(scales)
+    return model
+
+
+def _cpu_model(ngram="gpu", dtype=torch.float32, int8=False) -> DecisionModel:
     torch.manual_seed(SEED)
-    return DecisionModel(_config(ngram)).eval().to(dtype)
+    model = DecisionModel(_config(ngram)).eval().to(dtype)
+    return _with_int8_projections(model) if int8 else model
 
 
 def _needs_triton() -> None:
@@ -64,16 +88,23 @@ def _needs_triton() -> None:
     pytest.importorskip("triton")
 
 
-def _model(ngram="gpu") -> DecisionModel:
+def _model(ngram="gpu", int8=False) -> DecisionModel:
     """The tiny decision model in bfloat16 on the GPU, the same weights for every call."""
     _needs_triton()
     torch.manual_seed(SEED)
-    return DecisionModel(_config(ngram)).eval().to("cuda", torch.bfloat16)
+    model = DecisionModel(_config(ngram)).eval().to("cuda", torch.bfloat16)
+    return _with_int8_projections(model) if int8 else model
 
 
 @pytest.fixture(params=["gpu", "cpu"])
 def ngram(request) -> str:
     """Where the n-gram embedding tables are kept."""
+    return request.param
+
+
+@pytest.fixture(params=[False, True], ids=["plain", "int8"])
+def int8(request) -> bool:
+    """Whether the hyper-connections' projections are stored in int8."""
     return request.param
 
 
@@ -121,18 +152,20 @@ def _close(got, expected, tol=2e-2) -> None:
 
 
 @pytest.mark.parametrize("final", [False, True])
-def test_gated_residual_computes_what_transformers_forward_computes(final):
+def test_gated_residual_computes_what_transformers_forward_computes(final, int8):
     # A layer's hyper-connection returns the mixed input, the streams, and the injection weights, and the final one,
-    # without injection weights, the mixed input only
-    module = _hyper_connections(_cpu_model())[-1 if final else 0]
+    # without injection weights, the mixed input only. Int8 projections pass their weights expanded as their own
+    # forward expands them, so the function computes the same values
+    module = _hyper_connections(_cpu_model(int8=int8))[-1 if final else 0]
     assert (module.block_inject_weight is None) == final
+    assert all(is_int8_linear(getattr(module, name)) == int8 for name in PROJECTIONS
+               if getattr(module, name) is not None)
     streams = torch.randn(3, 17, module.hc_count * module.hidden_size)
-    norm, inject = module.hc_norm, module.block_inject_weight
+    norm = module.hc_norm
     with torch.no_grad():
         expected = module(streams)
-        got = gated_residual(streams, norm.weight, norm.eps, norm.group_size, module.input_mix_weight_down.weight,
-                             module.input_mix_weight_up.weight, None if inject is None else inject.weight,
-                             module.hc_count)
+        weights = [projection_weight(getattr(module, name), streams.dtype) for name in PROJECTIONS]
+        got = gated_residual(streams, norm.weight, norm.eps, norm.group_size, *weights, module.hc_count)
     if final:
         got, expected = (got,), (expected,)
     for x, y in zip(got, expected):
@@ -150,8 +183,8 @@ def test_qwen4_hyper_connections_are_recognized_by_their_parts():
     assert sum(module.block_inject_weight is None for module in found) == 1
 
 
-def test_every_hyper_connection_is_compiled_once(triton_available):
-    model = _cpu_model()
+def test_every_hyper_connection_is_compiled_once(triton_available, int8):
+    model = _cpu_model(int8=int8)
     names = compile_hyper_connections(model)
     assert len(names) == HYPER_CONNECTIONS
     assert all(vars(module)["forward"].compiled_hyper_connection for module in _hyper_connections(model))
@@ -197,29 +230,38 @@ def test_hyper_connection_in_training_mode_runs_its_own_forward(triton_available
         module(torch.randn(2, 5, module.hc_count * module.hidden_size))
 
 
-def test_hyper_connection_with_other_projections_keeps_its_forward(triton_available):
-    class OtherLinear(torch.nn.Linear):
-        """A linear layer of another class, as a quantized model's may be."""
+class OtherLinear(torch.nn.Linear):
+    """A linear layer of another class, as a quantized model's may be."""
 
+
+@pytest.mark.parametrize("other", ["other_class", "int8_with_bias", "int8_with_other_forward"])
+def test_hyper_connection_with_other_projections_keeps_its_forward(triton_available, other):
     model = _cpu_model()
     first = _hyper_connections(model)[0]
     down = first.input_mix_weight_down
-    first.input_mix_weight_down = OtherLinear(down.in_features, down.out_features, bias=False)
+    if other == "other_class":
+        first.input_mix_weight_down = OtherLinear(down.in_features, down.out_features, bias=False)
+    else:
+        first.input_mix_weight_down = torch.nn.Linear(down.in_features, down.out_features,
+                                                      bias=other == "int8_with_bias")
+        assert int8_linears(first, {"input_mix_weight_down": "int8"}) == 1
+        if other == "int8_with_other_forward":
+            first.input_mix_weight_down.forward = lambda x: x
     names = compile_hyper_connections(model)
     assert len(names) == HYPER_CONNECTIONS - 1
     assert "forward" not in vars(first)
 
 
-def test_compiled_model_answers_as_eager(ngram):
-    eager, compiled = _model(ngram), _model(ngram)
+def test_compiled_model_answers_as_eager(ngram, int8):
+    eager, compiled = _model(ngram, int8), _model(ngram, int8)
     compile_hyper_connections(compiled)
     for lengths, num_options in (([40], [3]), ([50, 23, 9], [3, 5, 2]), ([300, 37], [4, 2])):
         batch = _batch(lengths, num_options)
         _close(_answers(compiled, batch), _answers(eager, batch))
 
 
-def test_compiled_hyper_connection_matches_its_own_forward_closely():
-    model = _model()
+def test_compiled_hyper_connection_matches_its_own_forward_closely(int8):
+    model = _model(int8=int8)
     module = _hyper_connections(model)[0]
     streams = torch.randn(4, 33, module.hc_count * module.hidden_size, device="cuda", dtype=torch.bfloat16)
     with torch.no_grad():
@@ -230,29 +272,33 @@ def test_compiled_hyper_connection_matches_its_own_forward_closely():
         torch.testing.assert_close(x.float(), y.float(), rtol=2e-2, atol=2e-2)
 
 
-def test_one_compile_covers_every_batch_size_and_length(monkeypatch):
+def test_one_compile_covers_every_batch_size_length_and_projection_kind(monkeypatch):
     from torch._dynamo.testing import CompileCounterWithBackend
 
     _needs_triton()
+    # The compiles of earlier tests would count toward torch.compile's limit for the function
+    torch._dynamo.reset()
     counter = CompileCounterWithBackend("inductor")
     compiled = torch.compile(gated_residual, fullgraph=True, backend=counter)
     monkeypatch.setattr(hyper_connections, "_compiled_gated_residual", lambda: compiled)
-    model = _model()
-    compile_hyper_connections(model)
     shapes = [([40], [3]), ([50, 23], [3, 2]), ([90, 12, 7], [4, 2, 2]), ([120, 64, 33, 20], [2, 2, 3, 3]),
               ([17], [2]), ([200, 100], [3, 3])]
-    for lengths, num_options in shapes:
-        _answers(model, _batch(lengths, num_options))
+    for int8 in (False, True):
+        model = _model(int8=int8)
+        compile_hyper_connections(model)
+        for lengths, num_options in shapes:
+            _answers(model, _batch(lengths, num_options))
     # A function is compiled for the layers' hyper-connections and one for the final one, which returns less, and
-    # batch size 1 may add some, since compiling fixes dimensions of size 1. One compile per shape would make twelve
+    # batch size 1 may add some, since compiling fixes dimensions of size 1. The model with int8 projections reuses
+    # them. One compile per shape and model would make twenty-four
     assert counter.frame_count <= 6
 
 
-def test_graph_runner_records_the_compiled_hyper_connections(ngram):
+def test_graph_runner_records_the_compiled_hyper_connections(ngram, int8):
     from hmf.eval.decision.graphs import DecisionGraphRunner
 
     pytest.importorskip("flash_attn")
-    eager, compiled = _model(ngram), _model(ngram)
+    eager, compiled = _model(ngram, int8), _model(ngram, int8)
     compile_hyper_connections(compiled)
     runner = DecisionGraphRunner(compiled, PAD, length_multiple=16)
     batch = _batch([50, 23, 9], [3, 5, 2], seed=1)
