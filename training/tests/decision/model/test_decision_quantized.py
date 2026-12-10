@@ -189,7 +189,8 @@ def test_settings_change_exactly_the_modules_they_name():
     counts = install_quantized_weights(_model("qwen4").model, quantized.config.text_config)
     # 4 experts modules, and per layer the int8 layers the pattern names: attention (4) or linear attention (5),
     # the shared expert (3), and the two hyper-connections' projections (6)
-    assert counts == {"experts_int4": 4, "experts_int4_s8": 4, "linear_q35": 1 * 4 + 3 * 5 + 4 * (3 + 6),
+    assert counts == {"experts_int4": 4, "experts_int4_s8": 4, "experts_nf4_fused": 0,
+                      "linear_q35": 1 * 4 + 3 * 5 + 4 * (3 + 6),
                       "embed_int8": 1}
     for name, module in quantized.model.named_modules():
         if name.endswith(("mlp.gate", "shared_expert_gate")):
@@ -209,7 +210,7 @@ def test_routers_are_never_stored_in_int8():
 def test_model_without_settings_is_unchanged():
     model = _model("qwen4")
     assert install_quantized_weights(model.model, model.config.text_config) == {
-        "experts_int4": 0, "experts_int4_s8": 0, "linear_q35": 0, "embed_int8": 0}
+        "experts_int4": 0, "experts_int4_s8": 0, "experts_nf4_fused": 0, "linear_q35": 0, "embed_int8": 0}
     assert all(parameter.is_floating_point() for parameter in model.parameters())
 
 

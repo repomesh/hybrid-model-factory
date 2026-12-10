@@ -4,6 +4,9 @@ Each is turned on by a setting of the backbone's config (text_config), and every
 
     experts_int4: G             the routed experts' stacked weights in NF4, with one scale per G input channels
     experts_int4_s8: true       those scales in 8 bits, with an offset and a step per output row (with experts_int4)
+    experts_nf4_fused: {...}    the NF4 experts run by fused Triton kernels in calls of at most max_pairs token-expert
+                                pairs (see nf4_moe_kernels.py), and expanded as below in larger calls (with
+                                experts_int4)
     linear_q35: {regex: int8}   weight-only int8 for the linear layers whose names match a regex, with one scale per
                                 output row (the routers are never changed)
     embed_int8: true            the token embedding in int8, with one scale per row
@@ -177,6 +180,75 @@ def nf4_expert_scales_in_8_bits(backbone: nn.Module, enabled: bool) -> int:
     return count
 
 
+# The kernel settings of experts_nf4_fused, by their long names and their short ones
+FUSED_SETTINGS = {"BM": "block_m", "BN": "block_n", "BN2": "block_n_down", "nw": "num_warps", "ns": "num_stages",
+                  "nw2": "num_warps_down", "ns2": "num_stages_down"}
+
+
+def _fused_or_expanded(module: nn.Module, method: Callable, max_pairs: int, kernel: Dict[str, int]) -> Callable:
+    """
+    Wraps an NF4 experts module's forward so that a call the fused kernels can take runs them, and any other call
+    runs the module's forward, which expands the weights.
+    """
+    from . import nf4_moe_kernels
+
+    @functools.wraps(method)
+    def forward(hidden_states, top_k_index, top_k_weights):
+        fits = top_k_index.numel() <= max_pairs and hidden_states.is_cuda and hidden_states.dtype == torch.bfloat16
+        if fits and not (torch.is_grad_enabled() and hidden_states.requires_grad):
+            parameters = module._parameters
+            return nf4_moe_kernels.nf4_moe_fused(
+                hidden_states, top_k_index, top_k_weights, parameters["gate_up_proj"], parameters["gate_up_proj_s"],
+                parameters["down_proj"], parameters["down_proj_s"], parameters.get("gate_up_proj_s2"),
+                parameters.get("down_proj_s2"), **kernel,
+            )
+        return method(hidden_states, top_k_index, top_k_weights)
+
+    forward.fused_nf4_experts = True
+    return forward
+
+
+def fused_nf4_experts(backbone: nn.Module, spec) -> int:
+    """
+    Makes backbone's NF4 experts run the fused kernels of nf4_moe_kernels.py in small calls (experts_nf4_fused, see
+    the module's docstring), and returns the number of experts modules changed. It needs the experts in NF4
+    (nf4_experts) first. A call runs the kernels when it has at most max_pairs token-expert pairs, runs on a GPU in
+    bfloat16, and needs no gradients; any other call expands the weights.
+
+    Args:
+        backbone: The decision model's backbone.
+        spec: True, or a dict with max_pairs (4,096 by default, at most 8,192) and the kernels' tile and launch
+            settings (block_m, block_n, block_n_down, num_warps, num_stages, num_warps_down, num_stages_down, or
+            their short names BM, BN, BN2, nw, ns, nw2, ns2), or None or empty for no change.
+    """
+    if not spec:
+        return 0
+    from .nf4_moe_kernels import MAX_PAIRS, check_shapes
+
+    settings = dict(spec) if isinstance(spec, dict) else {}
+    max_pairs = int(settings.pop("max_pairs", 4096))
+    if not 0 < max_pairs <= MAX_PAIRS:
+        raise ValueError(f"experts_nf4_fused: max_pairs must be between 1 and {MAX_PAIRS}, got {max_pairs}.")
+    kernel = {FUSED_SETTINGS.get(name, name): int(value) for name, value in settings.items()}
+    unknown = set(kernel) - set(FUSED_SETTINGS.values())
+    if unknown:
+        raise ValueError(f"experts_nf4_fused: unknown settings {sorted(unknown)}.")
+    count = 0
+    for module in backbone.modules():
+        parameters = module._parameters
+        if "gate_up_proj_s" not in parameters:
+            continue
+        _, intermediate2, half_hidden = parameters["gate_up_proj"].shape
+        hidden = 2 * half_hidden
+        check_shapes(hidden, intermediate2 // 2, hidden // parameters["gate_up_proj_s"].shape[2],
+                     kernel.get("block_n", 64), kernel.get("block_n_down", 128))
+        module.forward = _fused_or_expanded(module, module.forward, max_pairs, kernel)
+        count += 1
+    if not count:
+        raise ValueError("experts_nf4_fused needs NF4 experts (experts_int4), and the backbone has none.")
+    return count
+
+
 def int8_linear_forward(linear: nn.Linear, x: torch.Tensor) -> torch.Tensor:
     """The forward of a linear layer whose weight is stored in int8 with a scale per output row (linear_q35)."""
     weight = (linear.weight.to(linear.weight_s.dtype) * linear.weight_s.unsqueeze(1)).to(x.dtype)
@@ -256,6 +328,7 @@ def install_quantized_weights(backbone: nn.Module, text_config) -> Dict[str, int
     return {
         "experts_int4": nf4_experts(backbone, getattr(text_config, "experts_int4", None)),
         "experts_int4_s8": nf4_expert_scales_in_8_bits(backbone, getattr(text_config, "experts_int4_s8", False)),
+        "experts_nf4_fused": fused_nf4_experts(backbone, getattr(text_config, "experts_nf4_fused", None)),
         "linear_q35": int8_linears(backbone, getattr(text_config, "linear_q35", None)),
         "embed_int8": int8_embedding(backbone, getattr(text_config, "embed_int8", False)),
     }
