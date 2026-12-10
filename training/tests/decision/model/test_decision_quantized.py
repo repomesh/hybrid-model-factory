@@ -184,6 +184,27 @@ def test_qwen4_with_ngram_tables_in_cpu_memory_answers_as_its_decoded_weights():
     torch.testing.assert_close(_log_probs(quantized, batch), _log_probs(decoded, batch), rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("ngram", ["gpu", "cpu"])
+def test_int8_layers_expand_in_one_kernel_on_gpu_and_answer_bitwise_as_without_it(ngram, monkeypatch):
+    if not torch.cuda.is_available():
+        pytest.skip("the kernel needs a GPU")
+    pytest.importorskip("triton")
+    import hmf.model.hybrid_zoo.models.decision.int8_kernels as kernels
+    import hmf.model.hybrid_zoo.models.decision.quantized as quantized
+
+    calls = []
+    original = kernels.expand_int8
+    monkeypatch.setattr(kernels, "expand_int8", lambda *a: (calls.append(1), original(*a))[1])
+    model, _ = _quantized_pair("qwen4", "all", ngram)
+    batch = _batch([40, 23, 9], [3, 5, 2])
+    got = _log_probs(model, batch)
+    # Every int8 layer ran the kernel once
+    assert len(calls) == sum(is_int8_linear(module) for module in model.modules())
+    monkeypatch.setattr(quantized, "_triton_available", lambda: False)
+    torch.testing.assert_close(got, _log_probs(model, batch), rtol=0, atol=0)
+    assert len(calls) == sum(is_int8_linear(module) for module in model.modules())
+
+
 def test_settings_change_exactly_the_modules_they_name():
     quantized = _model("qwen4", SETTINGS["all"])
     counts = install_quantized_weights(_model("qwen4").model, quantized.config.text_config)

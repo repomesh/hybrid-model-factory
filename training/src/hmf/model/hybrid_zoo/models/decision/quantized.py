@@ -8,13 +8,16 @@ Each is turned on by a setting of the backbone's config (text_config), and every
                                 pairs (see nf4_moe_kernels.py), and expanded as below in larger calls (with
                                 experts_int4)
     linear_q35: {regex: int8}   weight-only int8 for the linear layers whose names match a regex, with one scale per
-                                output row (the routers are never changed)
+                                output row (the routers are never changed). On a GPU, the weights expand in one
+                                Triton kernel (see int8_kernels.py) with the same bits as in PyTorch, so the
+                                linear_q35_deq8 setting, which asks for that kernel, is ignored
     embed_int8: true            the token embedding in int8, with one scale per row
 
 Each setting replaces the parameters it covers by their stored form before the checkpoint loads, so that loading
 fills them, and changes the forward of their module to expand them first, then run the module's own computation on
-the expanded weights. The expanded weights live only during that forward. The expansion is plain PyTorch, reads
-nothing back from the GPU, and so runs inside CUDA graphs (see eval/decision/graphs.py).
+the expanded weights. The expanded weights live only during that forward. They are expanded in plain PyTorch,
+except for int8 linear layers on a GPU, which expand in one Triton kernel. Neither reads anything back from the GPU,
+so both run inside CUDA graphs (see eval/decision/graphs.py).
 
 The stored forms, by parameter (E experts, O output and I input channels):
 
@@ -249,9 +252,34 @@ def fused_nf4_experts(backbone: nn.Module, spec) -> int:
     return count
 
 
+def _triton_available() -> bool:
+    """Whether Triton can run kernels on this machine's GPU."""
+    from torch.utils._triton import has_triton
+
+    return has_triton()
+
+
+def _expands_in_one_kernel(codes: torch.Tensor, scales: torch.Tensor, x: torch.Tensor) -> bool:
+    """
+    Whether int8_kernels.expand_int8 gives this layer's expanded weight with the same bits as PyTorch, which it does
+    on a GPU with Triton, for bfloat16 inputs and scales in bfloat16 or float32 (see int8_kernels.py).
+    """
+    return (codes.is_cuda and x.dtype == torch.bfloat16 and scales.dtype in (torch.bfloat16, torch.float32)
+            and _triton_available())
+
+
 def int8_linear_forward(linear: nn.Linear, x: torch.Tensor) -> torch.Tensor:
-    """The forward of a linear layer whose weight is stored in int8 with a scale per output row (linear_q35)."""
-    weight = (linear.weight.to(linear.weight_s.dtype) * linear.weight_s.unsqueeze(1)).to(x.dtype)
+    """
+    The forward of a linear layer whose weight is stored in int8 with a scale per output row (linear_q35). The weight
+    expands in one Triton kernel when that gives the same bits as PyTorch, and in PyTorch otherwise.
+    """
+    codes, scales = linear.weight, linear.weight_s
+    if _expands_in_one_kernel(codes, scales, x):
+        from .int8_kernels import expand_int8
+
+        weight = expand_int8(codes, scales)
+    else:
+        weight = (codes.to(scales.dtype) * scales.unsqueeze(1)).to(x.dtype)
     return F.linear(x, weight, linear.bias)
 
 
