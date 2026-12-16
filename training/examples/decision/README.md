@@ -2,10 +2,11 @@
 
 A **decision model** reads a situation, a question about it, and a list of possible answers (the options), and returns how likely each option is to be the right one. HMF builds it from a language model, by removing the part that writes text and adding a small part that scores the options (the "head"). Training then teaches the model to answer well and to give probabilities you can trust.
 
-This guide has two parts:
+This guide has two parts, and a section on compressed models:
 
 - [Part 1: Converting an LLM to a Decision Model](#part-1-converting-an-llm-to-a-decision-model) turns a language model into a decision model and trains it from the start.
 - [Part 2: Fine-tuning an Existing Decision Model](#part-2-fine-tuning-an-existing-decision-model) adapts a decision model that is already trained to your own questions, which takes much less data and time.
+- [Compressed Models and Speed Settings](#compressed-models-and-speed-settings) describes the weights stored in 4 or 8 bits that a decision model can load, and the opt-in settings that make it faster.
 
 Run every command from the `training/` folder. The steps use example configs, which you copy and change to point at your own paths (the paths to change are marked in each file).
 
@@ -211,6 +212,9 @@ The steps stay the same for other models and other data, with the changes listed
 
 - **Another base model.** Convert it in step 1 (`base_model_name_or_path`), and point every later config at the new model folder. If its tokenizer differs from Qwen3.5's (for example any Qwen3 or Llama model), redo steps 2 and 4, because the data must be tokenized for it. Set the anchor (`decision_anchor_model`) to the new base model.
 - **HMF's hybrid models** (with GKA, Gated DeltaNet, or Mamba layers) work as they are. Set `lora_target: all`, so that the adapters also cover their layers.
+- **Multimodal checkpoints** (Qwen3.5, Gemma 4, Inkling 2, Qwen4) keep only their text decoder. Step 1 loads the checkpoints of Gemma 4, Inkling 2 ([Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)), and Qwen4 with their multimodal class, which loads their text weights, and drops their vision and audio parts.
+- **Qwen4** attends with indexed attention, where each token attends only to the tokens its indexer selects, up to a budget of tokens. With `decision_attention: bidirectional`, a prompt within the budget is attended as a whole, and `decision_indexed_attention` sets how a longer one is attended, either `sparse` (each token selects within the budget from the whole prompt, the default) or `dense` (each token attends to the whole prompt). Its n-gram embedding tables are large, and `decision_ngram_device: cpu` keeps them in CPU memory, frozen, which leaves the GPU's memory to the rest of the model.
+- **Mixtures of experts** (Qwen3.5's, Qwen4's, MiniCPM5's) can run with fewer experts per token than they were trained with, by lowering `num_experts_per_tok` in the backbone's config. With `moe_topk_renormalize: false`, each kept expert keeps the weight it had with all of them, instead of the kept experts' weights being scaled up to sum to 1. MiniCPM5's router also needs `moe_topk_norm_k: 16`, the number of experts it was trained with.
 - **Larger models** need more GPU memory. The first two settings below reduce the memory that training uses, and the script after them shows where training time goes.
   - `decision_checkpoint_min_tokens: 4096` saves memory on long batches only, at little cost in speed (it recomputes some values instead of storing them).
   - DeepSpeed ZeRO-3 splits the model across the GPUs, for models that do not fit on one. [train/qwen3_5_2b/lora_v19_z3.yaml](train/qwen3_5_2b/lora_v19_z3.yaml) trains model 2 with it.
@@ -269,7 +273,16 @@ python scripts/strands_to_hmf_decision.py --checkpoint StrandsAgents/strands-dec
 
 The first command writes the decision model to `path/to/strands-v19/model` and its adapter, which also holds the trained head, to `path/to/strands-v19/adapter`. The second writes one decision model to `path/to/strands-v19-merged`. Either way, the converted model gives the same answers as the original, and keeps its calibration.
 
-At the end, the conversion prints the values of three settings that the configs of Part 2 must use for this model, which are the longest prompt (`cutoff_len`), whether prompts start with the BOS token (`decision_force_bos`), and the smoothing of rating questions (`decision_ordinal_smoothing`). With `--check_data path/to/rows.jsonl`, it also prepares a check that Strands Decider's own code gives the converted model's probabilities on those rows, which runs in Strands Decider's environment. Models built on Qwen3.5 can be converted, but models built on Gemma 4 cannot yet.
+At the end, the conversion prints the values of three settings that the configs of Part 2 must use for this model, which are the longest prompt (`cutoff_len`), whether prompts start with the BOS token (`decision_force_bos`), and the smoothing of rating questions (`decision_ordinal_smoothing`). With `--check_data path/to/rows.jsonl`, it also prepares a check that Strands Decider's own code gives the converted model's probabilities on those rows, which runs in Strands Decider's environment. This script converts the models built on Qwen3.5.
+
+Strands Decider v2's models, built on Gemma 4 (e.g., [strands-decider-E2B-gemma4-v2-2611](https://huggingface.co/StrandsAgents/strands-decider-E2B-gemma4-v2-2611)), are converted with their own script:
+
+```bash
+python scripts/strands_v2_to_hmf_decision.py --checkpoint StrandsAgents/strands-decider-E2B-gemma4-v2-2611 \
+    --output_dir path/to/strands-decider-e2b-v2
+```
+
+The converted model reads the same prompts as Strands Decider v2 (the `strands_chat` format, see [data/README.md](../../data/README.md#decision-prompt-formats)), with the same attention (`decision_attention: prefix_bidir`, where the state and the question each attend to themselves in both directions, and the question also attends to the state) and the same readout, so it gives the same answers. The conversion also saves the model's calibration, and the setting that makes evaluation and serving refuse a prompt longer than the one it was validated on, as Strands Decider v2 does. The conversion writes one decision model, without an adapter, which trains as the third way below describes.
 
 ### Three Ways to Start Training
 
@@ -377,6 +390,52 @@ hmf decision-eval evaluate  $M --adapter_name_or_path $C --data path/to/my-data/
 ```
 
 `--split all --limit 0` uses every row of each file, since these files are already separate sets. The fine-tuned model is then asked questions as in [step 8](#8-ask-the-model-questions). To compare with the starting model, run the same commands without `--adapter_name_or_path`. Calibrating it replaces the calibration it came with.
+
+## Compressed Models and Speed Settings
+
+A decision model can store its weights in 4 or 8 bits, which makes it several times smaller, and its modules expand them as they run. Settings in the `text_config` of the model's `config.json` name the stored forms, and loading the model builds them, so a compressed model is evaluated and served like any other.
+
+| setting | what is stored |
+| --- | --- |
+| `experts_int4: G` | the routed experts' weights in NF4, with one scale per G input channels |
+| `experts_int4_s8: true` | those scales in 8 bits, with an offset and a step per row |
+| `linear_q35: {regex: int8}` | the linear layers whose names match the regex in int8, with one scale per row (the routers are never changed) |
+| `embed_int8: true` | the token embedding in int8, with one scale per row |
+| `linear_fp8_sel: [...]` | the attention and MLP projections that the list names (`"i"` for every projection of layer i, `"i.name"` for one), in FP8 with one scale per row |
+| `linear_fp8: true` | every other attention and MLP projection in FP8 |
+| `linear_int4: G` | every attention and MLP projection that `linear_fp8_sel` leaves, in NF4 with one scale per G input channels |
+| `linear_int4_s8: a8` | those scales in 8 bits, with an offset and a step per row (`u8`, a step only) |
+| `linear_rot: B` | the signs of a rotation of each projection's input, in blocks of B. The weights were rotated the other way before they were quantized, which spreads their outliers, and the model rotates the inputs as it runs, so the products stay the same |
+
+FP8 projections multiply their FP8 weights by their inputs converted to FP8. Three more settings in the same `config.json` change how the stored weights run:
+
+- `linear_int4_fp8: true` expands the NF4 projections to FP8 and multiplies them in FP8 too.
+- `linear_fp8_share: true` converts an input that several projections share (q, k, and v, or gate and up) to FP8 once, with the same bits.
+- `linear_rot_kernel: triton` rotates the input of an FP8 projection and converts it to FP8 in one pass, with answers that differ by rounding only.
+
+**Speed settings** make a model faster without changing its checkpoint. Set them when the model loads, with `--model_settings` (YAML text or a file) on `hmf decision-serve`, `hmf decision-eval calibrate`, and `hmf decision-eval evaluate`, or with `model_settings:` in a suite:
+
+```bash
+hmf decision-serve path/to/qwen4-decision-model --model_settings examples/decision/settings/qwen4_fast.yaml \
+    --cuda_graphs --compile_hyper_connections
+```
+
+[settings/qwen4_fast.yaml](settings/qwen4_fast.yaml) holds the settings for any Qwen4 decision model, and [settings/qwen4_nf4_fast.yaml](settings/qwen4_nf4_fast.yaml) adds those for NF4 experts. Most of them give the same answers to the bit, and the others change them by rounding only.
+
+| setting | what it makes faster | answers |
+| --- | --- | --- |
+| `experts_nf4_expand_kernel: true` (or `dequant_kernel: triton`) | NF4 experts expanded in one Triton kernel | the same bits |
+| `experts_nf4_fused: {max_pairs: N}` | NF4 experts run by fused kernels that read the 4-bit weights, in calls of at most N token-expert pairs | within rounding |
+| `experts_nf4_w4a16: {max_pairs: N}` | NF4 experts run by one grouped product that expands their weights in registers, in calls of at most N pairs | within rounding |
+| `indexer_scores_by_prompt: {...}` | Qwen4's token selection beyond the indexers' budget, each prompt scored alone, with optional fused steps | the same bits |
+| `selected_attention_kernel: {min_length: N}` | Qwen4's attention beyond the budget, from N tokens on, over each token's selected keys only | within rounding |
+| `graph_long_max_length: N` | CUDA graphs (`--cuda_graphs`) for Qwen4 batches beyond the budget, of at most N tokens | the same bits |
+| `fused_injection`, `fused_gated_norm`, `gdn_contiguous_inputs`, `router_topk`, `experts_fused_weighted_sum`, `experts_fused_gate` (each `true`) | six steps of Qwen4's layers, each in one Triton pass | the same bits |
+| `ngram_rows_pinned: true` | the copy of Qwen4's n-gram rows to the GPU, with `decision_ngram_device: cpu` | the same bits |
+
+Two options of the commands make models faster too. `--cuda_graphs` records the model's pass and replays it, which cuts the time of small batches to the GPU's own work, and `--compile_hyper_connections` compiles Qwen4's hyper-connections, which makes large batches faster ([the evaluation guide](../../src/hmf/eval/decision/README.md#serving-options)).
+
+The Triton kernels need a GPU with Triton, and FP8 products need a GPU of compute capability 8.9 or higher (e.g., an H100). Most settings are refused when the model loads if they do not apply to it, such as an NF4 setting for a model without NF4 experts. The docstrings of `quantized.py`, `fused_layers.py`, `indexed_attention.py`, and `graphs.py` (in `src/hmf/model/hybrid_zoo/models/decision/` and `src/hmf/eval/decision/`) describe each setting in full.
 
 ## More Details
 

@@ -58,8 +58,8 @@ def load_model_settings(settings: Union[Dict[str, Any], str, None]) -> Dict[str,
     """
     Model settings as a mapping from setting name to value, from a mapping, YAML text as the command line passes it,
     or the path of a YAML file, or an empty mapping for None. The settings are set in the backbone's config
-    (text_config) when the model loads, so that, for example, the speed settings of models/decision/ apply to a saved
-    checkpoint without changing it.
+    (text_config) when the model loads, so that, for example, the speed settings in examples/decision/settings/ apply
+    to a saved checkpoint without changing it.
     """
     if settings is None:
         return {}

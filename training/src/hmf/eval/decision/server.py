@@ -552,7 +552,7 @@ def serve(
         compile_hyper_connections: Whether to compile the backbone's hyper-connections (Qwen4's), which makes large
             batches faster. A backbone without them is left as it is (see predictor.py). Defaults to False.
         model_settings: Settings set in the backbone's config when the model loads, as YAML text or a YAML file's
-            path (see predictor.py's load_model_settings), such as the speed settings of models/decision/.
+            path (see predictor.py's load_model_settings), such as the speed settings in examples/decision/settings/.
             Defaults to None.
     """
     if not is_loopback(host):

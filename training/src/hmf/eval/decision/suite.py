@@ -15,7 +15,7 @@ Values on the command line (key=value, e.g. jevbench.max_len=3072) override the 
     cuda_graphs: whether the model answers through CUDA graphs (see graphs.py), false by default
     compile_hyper_connections: whether the backbone's hyper-connections (Qwen4's) are compiled, false by default
     model_settings: settings set in the backbone's config when the model loads, as a mapping or a YAML file's path
-        (see predictor.py's load_model_settings), such as the speed settings of models/decision/
+        (see predictor.py's load_model_settings), such as the speed settings in examples/decision/settings/
     calibration: {dataset or data, split, limit, method, gate}: fitted first, and used by everything after;
         gate, optional, holds the gate settings (rule, target, params, take_options, min_count,
         use_weights; see gate.py), and the benchmarks then report what the gate takes

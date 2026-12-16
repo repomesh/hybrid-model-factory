@@ -477,8 +477,8 @@ class DecisionModelTeacher:
             which leaves a backbone without them as it is (see models/decision/hyper_connections.py). Defaults to
             False.
         model_settings: Settings to set in the backbone's config (text_config) before the model is built, such as
-            the speed settings of models/decision/ (see eval/decision/predictor.py's load_model_settings), each
-            logged. The saved checkpoint is not changed. Defaults to None.
+            the speed settings in examples/decision/settings/ (see eval/decision/predictor.py's
+            load_model_settings), each logged. The saved checkpoint is not changed. Defaults to None.
     """
 
     def __init__(
