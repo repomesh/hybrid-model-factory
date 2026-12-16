@@ -777,3 +777,27 @@ def test_lora_steps_get_the_same_losses_and_gradients_with_the_selected_attentio
         optimizer.step()
     assert losses[-1] < losses[0]
     assert flips <= 5 and loss_difference <= 1e-4 and gradient_difference <= 5e-3
+
+
+@needs_cuda
+def test_graphs_beyond_the_budget_answer_as_the_pass_without_them(converted):
+    # A prompt beyond the indexers' budget gets a graph with long_max_length, padded to its bucket, with its padding
+    # mask made inside the graph, and answers as the runner's pass without a graph does, up to the padding's rounding
+    from hmf.eval.decision.graphs import DecisionGraphRunner
+
+    tokenizer = AutoTokenizer.from_pretrained(converted["output_dir"])
+    model = _load(converted, attention="bidirectional", mode="sparse").to(torch.bfloat16)
+    encoded = _encoded(converted)
+    budget = DecisionConfig.from_pretrained(converted["output_dir"]).text_config.indexer_budget
+    assert len(encoded.input_ids) > budget
+    prompts = ([encoded.input_ids] * 2, [encoded.opt_idx] * 2, [encoded.answer_idx] * 2)
+    pad = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
+    plain = DecisionGraphRunner(model, pad)
+    long = DecisionGraphRunner(model, pad, long_max_length=4096)
+    with torch.no_grad():
+        expected, graphed = plain(*prompts), long(*prompts)
+        assert len(plain.graphs) == 0 and len(long.graphs) == 1
+        for a, b in zip(graphed, expected):
+            assert max(abs(x - y) for x, y in zip(a, b)) < 1e-2
+        # A second call replays the graph, with the same answers exactly
+        assert long(*prompts) == graphed

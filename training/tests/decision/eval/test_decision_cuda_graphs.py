@@ -139,12 +139,18 @@ def test_batches_outside_every_bucket_run_without_a_graph(name):
 def test_bucket():
     runner = DecisionGraphRunner.__new__(DecisionGraphRunner)
     runner.max_batch, runner.length_multiple, runner.max_length, runner.option_buckets = 8, 128, 4096, (8, 16, 32)
+    runner.long_max_length = None
     assert runner.bucket(1, 1, 1) == (1, 128, 8)
     assert runner.bucket(3, 129, 9) == (4, 256, 16)
     assert runner.bucket(8, 4096, 32) == (8, 4096, 32)
     assert runner.bucket(9, 100, 3) is None
     assert runner.bucket(1, 4097, 3) is None
     assert runner.bucket(1, 100, 33) is None
+    # With long_max_length, a longer batch gets a bucket while its rows times its padded length fit
+    runner.long_max_length = 8192
+    assert runner.bucket(1, 4097, 3) == (1, 4224, 8)
+    assert runner.bucket(2, 4000, 3) == (2, 4096, 8)
+    assert runner.bucket(2, 4097, 3) is None
 
 
 def test_warm_up_records_the_graphs_ahead():

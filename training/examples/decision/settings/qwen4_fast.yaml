@@ -24,3 +24,7 @@ indexer_scores_by_prompt:      # each prompt of a batch scored alone, so the ind
 selected_attention_kernel:     # each query attends over its selected keys only, not over every key with a dense mask
   min_length: 6144             # from this padded length on, below which the masked path is faster. The kernel sums
                                # the attention in another order, so it changes the answers by rounding only.
+
+### CUDA graphs, with the graph runner (cuda_graphs: true), for prompts longer than the budget ###
+graph_long_max_length: 8192    # the most tokens (rows times padded length) of a batch beyond the budget that gets a
+                               # graph. Its answers are those of the same batch without a graph, padded to the bucket.

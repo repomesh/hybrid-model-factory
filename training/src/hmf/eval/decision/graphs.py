@@ -20,8 +20,10 @@ help small batches only, since a large batch keeps the GPU busy anyway and paddi
 
 A bidirectional Qwen4 model runs from prompt lengths only for batches within its indexers' budget (see
 indexed_attention.py), so its graphs are recorded up to that length, and a longer batch runs without a graph, with a
-padding mask, as the model runs without the runner. If its n-gram tables are kept in CPU memory (cpu_tables.py), each
-graph reads their rows from fixed GPU buffers, which are filled before each replay, outside the graph.
+padding mask, as the model runs without the runner. With long_max_length, which is opt-in, a longer batch of at most
+that many tokens gets a graph too, recorded with a padding mask that the graph makes from the prompts' lengths. If
+its n-gram tables are kept in CPU memory (cpu_tables.py), each graph reads their rows from fixed GPU buffers, which
+are filled before each replay, outside the graph.
 
 All graphs share one memory pool, which is safe because every replay's outputs are copied out before the next
 replay. A runner answers one batch at a time, as the decision server sends them, and is not thread-safe.
@@ -82,6 +84,9 @@ class DecisionGraphRunner:
         max_length: The longest padded prompt a graph takes. Defaults to 4096, and at most the indexers' budget for
             Qwen4.
         option_buckets: The numbers of options graphs take, smallest first. Defaults to (8, 16, 32).
+        long_max_length: For Qwen4, the most tokens (rows times padded length) of a batch beyond the indexers'
+            budget that gets a graph, run with a padding mask. Defaults to graph_long_max_length in the backbone's
+            config, else None, for no graph beyond the budget.
     """
 
     def __init__(
@@ -92,6 +97,7 @@ class DecisionGraphRunner:
         length_multiple: int = 128,
         max_length: int = 4096,
         option_buckets: Sequence[int] = (8, 16, 32),
+        long_max_length: Optional[int] = None,
     ):
         if not torch.cuda.is_available() or next(model.parameters()).device.type != "cuda":
             raise ValueError("CUDA graphs need the model on a GPU.")
@@ -110,13 +116,20 @@ class DecisionGraphRunner:
         # One side stream for every recording's warm-up passes, so that their memory returns to one cache
         self.stream = torch.cuda.Stream(device=self.device)
         self.graphs: Dict[Tuple[int, int, int], _Graph] = {}
+        if long_max_length is None:
+            text_config = getattr(model.config, "text_config", model.config)
+            long_max_length = getattr(text_config, "graph_long_max_length", None)
+        # Only a model that runs from prompt lengths within a budget (Qwen4) has batches beyond it to record
+        self.long_max_length = int(long_max_length) if long_max_length and self.varlen_max_length is not None else None
 
     def bucket(self, batch: int, length: int, num_options: int) -> Optional[Tuple[int, int, int]]:
         """The (rows, length, options) bucket of a batch, or None if it fits none."""
         rows = 1 << max(0, batch - 1).bit_length()
         padded = -(-length // self.length_multiple) * self.length_multiple
         options = next((k for k in self.option_buckets if k >= num_options), None)
-        if rows > self.max_batch or padded > self.max_length or options is None:
+        if rows > self.max_batch or options is None:
+            return None
+        if padded > self.max_length and (self.long_max_length is None or rows * padded > self.long_max_length):
             return None
         return rows, padded, options
 
@@ -204,6 +217,19 @@ class DecisionGraphRunner:
             inputs["seq_lens"][j] = len(ids)
         return inputs
 
+    def _graph_inputs(self, static: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+        """
+        A recorded pass's inputs, which are the prompts' lengths for a bucket that runs from them, and otherwise, for
+        a bucket beyond the indexers' budget, a padding mask that the graph makes from the lengths' buffer.
+        """
+        length = static["input_ids"].shape[1]
+        if self.varlen_max_length is None or length <= self.varlen_max_length:
+            return {"attention_mask": None, **static}
+        inputs = {name: value for name, value in static.items() if name != "seq_lens"}
+        positions = torch.arange(length, device=self.device)
+        inputs["attention_mask"] = (positions < static["seq_lens"][:, None]).long()
+        return inputs
+
     @torch.no_grad()
     def _record(self, key: Tuple[int, int, int]) -> _Graph:
         """
@@ -215,12 +241,12 @@ class DecisionGraphRunner:
         self.stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(self.stream):
             for _ in range(3):
-                self.model(attention_mask=None, **static)
+                self.model(**self._graph_inputs(static))
         torch.cuda.current_stream().wait_stream(self.stream)
         ngram_rows = self.ngram.rows(static["input_ids"])
         graph = torch.cuda.CUDAGraph()
         with self.ngram.given(ngram_rows), torch.cuda.graph(graph, pool=self.pool):
-            log_probs = self.model(attention_mask=None, **static).log_probs
+            log_probs = self.model(**self._graph_inputs(static)).log_probs
         torch.cuda.synchronize()
         torch.cuda.empty_cache()  # The warm-up passes' memory, which replays never need
         entry = _Graph(graph=graph, log_probs=log_probs, ngram_rows=ngram_rows, **static)
