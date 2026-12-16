@@ -1,17 +1,22 @@
 """
-Tests for the selection step of Qwen4's indexed attention with the indexer_scores_by_prompt setting
-(models/decision/indexed_attention.py) and its Triton kernels (models/decision/indexed_attention_kernels.py), against
-the backbone's expressions, at Qwen4's shapes and at lengths from the first past the budget to 64k tokens. They need a
-GPU:
+Tests for the Triton kernels of Qwen4's indexed attention beyond its indexers' budget
+(models/decision/indexed_attention_kernels.py) and the settings that use them (models/decision/indexed_attention.py),
+against the backbone's expressions, at Qwen4's shapes and at lengths from the first past the budget to 64k tokens.
+They need a GPU:
 
     - scores for each prompt alone, which give a batch of one prompt the backbone's bits and the queries in blocks the
       right shape;
     - one GEMM, the fused relu-sum, and the fused product, each with the backbone's bits on every call;
     - the selection's steps after its top-k in one pass, with ties, padding on either side, and masks with gaps;
-    - the top-k over filtered candidates, with ties, signed zeros, NaN, too many candidates, and inputs it refuses.
+    - the top-k over filtered candidates, with ties, signed zeros, NaN, too many candidates, and inputs it refuses;
+    - attention over the selected keys, against SDPA with the backbone's dense mask in float32, whose bfloat16 error
+      the kernel's may exceed by at most 2 times, for the outputs and for the gradients, with padding on either side,
+      lengths that are not multiples of the 4-token groups, unsorted selections, strided inputs, no tensor of
+      queries by keys, a gradient check in float64, and queries with nothing selected.
 """
 
 import math
+import types
 
 import pytest
 import torch
@@ -259,3 +264,148 @@ def test_selection_with_filtered_topk_is_the_same(lengths, fused_positions, monk
     filtered = bidirectional_compression_indices(scores, counts, 2048, 4, fused_positions=fused_positions,
                                                  filtered_topk=True)
     assert torch.equal(filtered, plain)
+
+
+# Attention over the selected keys
+
+
+HEADS, KV_HEADS, DIM, BUDGET, GROUP = 16, 2, 256, 2048, 4
+
+
+def _selection(lengths, total, seed=0, left_padding=True, shuffle=False):
+    """The indexer's selection, from bidirectional_compression_indices, for prompts of these lengths padded to total."""
+    counts = _counts(lengths, left_padding)
+    generator = torch.Generator(device="cuda").manual_seed(seed)
+    scores = torch.randn(len(lengths), total, total // GROUP, device="cuda", generator=generator)
+    indices = bidirectional_compression_indices(scores, counts, BUDGET, GROUP, include_tail=True)
+    if shuffle:
+        indices = indices[..., torch.randperm(indices.shape[-1], device="cuda", generator=generator)]
+    return indices
+
+
+def _qkv(batch, total, seed=0, dtype=torch.bfloat16, contiguous=False):
+    """Queries, keys, and values as Qwen4's attention makes them, [B, L, H, D] transposed to [B, H, L, D]."""
+    generator = torch.Generator(device="cuda").manual_seed(seed + 1)
+    shapes = [(batch, total, HEADS, DIM), (batch, total, KV_HEADS, DIM), (batch, total, KV_HEADS, DIM)]
+    out = [torch.randn(s, device="cuda", generator=generator).to(dtype).transpose(1, 2) for s in shapes]
+    return [x.contiguous() for x in out] if contiguous else out
+
+
+def _masked_sdpa(q, k, v, indices, scale=None):
+    """The backbone's path, namely the dense mask of the selection, then SDPA over every key."""
+    from transformers.masking_utils import build_attention_mask_from_topk
+
+    config = types.SimpleNamespace(_attn_implementation="sdpa")
+    mask = build_attention_mask_from_topk(config, topk_indices=indices, query_states=q, kv_length=k.shape[-2])
+    repeats = q.shape[1] // k.shape[1]
+    k, v = k.repeat_interleave(repeats, dim=1), v.repeat_interleave(repeats, dim=1)
+    return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=scale)
+
+
+def _errors(got, masked, reference):
+    """The largest errors of the kernel and of bfloat16 masked SDPA against the float32 reference."""
+    return (got.float() - reference).abs().max().item(), (masked.float() - reference).abs().max().item()
+
+
+# Prompt lengths, the padded length, left padding, a shuffled selection, and contiguous inputs
+FORWARD_CASES = [
+    ([2049], 2049, True, False, False),
+    ([2050, 2051], 2051, True, False, False),
+    ([2051, 2049, 2050], 2051, False, False, False),
+    ([4096, 3001, 2500], 4096, True, False, False),
+    ([4093, 4096], 4096, False, True, True),
+    ([4099], 4099, True, True, False),
+    ([16384, 9999], 16384, True, False, False),
+    ([65536], 65536, True, False, False),
+]
+
+
+@pytest.mark.parametrize("lengths,total,left_padding,shuffle,contiguous", FORWARD_CASES)
+def test_selected_attention_forward_matches_masked_sdpa(lengths, total, left_padding, shuffle, contiguous):
+    indices = _selection(lengths, total, left_padding=left_padding, shuffle=shuffle)
+    q, k, v = _qkv(len(lengths), total, contiguous=contiguous)
+    assert contiguous or not q.is_contiguous()
+    with torch.no_grad():
+        reference = _masked_sdpa(q.float(), k.float(), v.float(), indices)
+        masked = _masked_sdpa(q, k, v, indices)
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        before = torch.cuda.memory_allocated()
+        out = kernels.selected_attention(q, k, v, indices)
+        torch.cuda.synchronize()
+        extra = torch.cuda.max_memory_allocated() - before
+        again = kernels.selected_attention(q, k, v, indices)
+    error, masked_error = _errors(out, masked, reference)
+    assert out.shape == reference.shape and out.dtype == q.dtype and torch.isfinite(out).all()
+    assert error <= 2.0 * masked_error
+    assert torch.equal(out, again)
+    # The output and the log-sum-exp, and no tensor of queries by keys, which would take L * L bytes as a mask alone
+    expected = out.numel() * out.element_size() + q.shape[0] * q.shape[1] * total * 4
+    assert extra <= expected + 2**24
+
+
+# Prompt lengths, the padded length, left padding, and a shuffled selection
+BACKWARD_CASES = [
+    ([2049], 2049, True, False),
+    ([2050, 2051], 2051, True, True),
+    ([4096, 3001], 4096, False, False),
+]
+
+
+@pytest.mark.parametrize("lengths,total,left_padding,shuffle", BACKWARD_CASES)
+def test_selected_attention_backward_matches_masked_sdpa(lengths, total, left_padding, shuffle):
+    indices = _selection(lengths, total, seed=3, left_padding=left_padding, shuffle=shuffle)
+    q, k, v = _qkv(len(lengths), total, seed=3)
+    generator = torch.Generator(device="cuda").manual_seed(7)
+    weight = torch.randn(q.shape, device="cuda", generator=generator)
+
+    def gradients(attention, dtype):
+        leaves = [x.detach().to(dtype).requires_grad_() for x in (q, k, v)]
+        (attention(*leaves, indices).float() * weight).sum().backward()
+        return [x.grad.float() for x in leaves]
+
+    reference = gradients(_masked_sdpa, torch.float32)
+    masked = gradients(_masked_sdpa, torch.bfloat16)
+    got = gradients(kernels.selected_attention, torch.bfloat16)
+    for g, m, r in zip(got, masked, reference):
+        error, masked_error = _errors(g, m, r)
+        assert torch.isfinite(g).all() and error <= 2.0 * masked_error
+
+
+def _tiny_case(seed=0, length=12, selected=6, unused=2, heads=4, kv_heads=2, dim=16, dtype=torch.float64):
+    """Tiny inputs for a gradient check, in which each query selects distinct random positions, some unused (-1)."""
+    generator = torch.Generator(device="cuda").manual_seed(seed)
+    q = torch.randn(1, heads, length, dim, dtype=dtype, device="cuda", generator=generator)
+    k = torch.randn(1, kv_heads, length, dim, dtype=dtype, device="cuda", generator=generator)
+    v = torch.randn(1, kv_heads, length, dim, dtype=dtype, device="cuda", generator=generator)
+    rows = [torch.randperm(length, device="cuda", generator=generator)[:selected] for _ in range(length)]
+    indices = torch.stack(rows)[None]
+    indices = torch.cat((indices, torch.full((1, length, unused), -1, device="cuda", dtype=indices.dtype)), -1)
+    return q, k, v, indices
+
+
+def test_selected_attention_in_float64_matches_and_passes_gradcheck():
+    q, k, v, indices = _tiny_case()
+    assert torch.allclose(kernels.selected_attention(q, k, v, indices), _masked_sdpa(q, k, v, indices),
+                          atol=1e-12, rtol=1e-10)
+    leaves = [x.clone().requires_grad_() for x in (q, k, v)]
+    assert torch.autograd.gradcheck(
+        lambda a, b, c: kernels.selected_attention(a, b, c, indices), leaves, eps=1e-6, atol=1e-7, rtol=1e-5
+    )
+
+
+def test_query_with_nothing_selected_gets_zeros():
+    q, k, v, indices = _tiny_case(dtype=torch.bfloat16)
+    indices[0, 3] = -1
+    out = kernels.selected_attention(q, k, v, indices)
+    assert torch.isfinite(out).all() and (out[0, :, 3] == 0).all()
+
+
+def test_selected_attention_refuses_inputs_it_does_not_take():
+    q, k, v, indices = _tiny_case(dtype=torch.bfloat16)
+    with pytest.raises(ValueError):
+        kernels.selected_attention(q, k.float(), v, indices)
+    with pytest.raises(ValueError):
+        kernels.selected_attention(q, k, v, indices[:, :5])
+    with pytest.raises(ValueError):
+        kernels.selected_attention(q[..., :12], k[..., :12], v[..., :12], indices)

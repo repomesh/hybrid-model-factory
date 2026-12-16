@@ -1,7 +1,19 @@
 """
-Triton kernels for the selection step of Qwen4's indexed attention, which the indexer_scores_by_prompt setting turns
-on (see indexed_attention.py). Each gives the same bits as the PyTorch operations it replaces, and each has a check of
-what it takes, so that other inputs run those operations instead:
+Triton kernels for Qwen4's indexed attention beyond its indexers' budget (see indexed_attention.py).
+
+selected_attention, for the selected_attention_kernel setting, attends over each query's selected keys only. The
+backbone instead turns the indexer's selection into a dense mask of queries by keys and runs SDPA over every key, so
+its memory and its work grow with the square of the length. selected_attention gives the same softmax attention, up
+to rounding, without any tensor of queries by keys. One program per query, group of query heads that share a key head,
+and prompt loads those query heads, reads the query's selection in blocks of positions, gathers the keys and values
+there, and keeps an online softmax in float32. Its backward recomputes the probabilities from the forward's
+log-sum-exp, writes the queries' gradient per query, and adds the keys' and values' gradients into float32 buffers
+with atomic additions, so these two are not bitwise reproducible from run to run, though the forward is. Inputs in
+float32 or float64 take a path without tensor-core products, which serves the tests' gradient checks.
+
+The other kernels serve the selection step of the indexer_scores_by_prompt setting. Each gives the same bits as the
+PyTorch operations it replaces, and each has a check of what it takes, so that other inputs run those operations
+instead:
 
     - relu_sum: the indexer's relu, the sum over its heads, and the scale, in one pass over the products;
     - fused_scores: the products and that relu-sum in one pass, which writes only the scores;
@@ -19,6 +31,7 @@ The module imports without Triton, so that indexed_attention.py can ask what the
 """
 
 import math
+from typing import Optional
 
 import numpy as np
 import torch
@@ -34,6 +47,8 @@ except ImportError:  # pragma: no cover
 FILTER_MIN_GROUPS = 8192
 # The candidates filtered_topk keeps per query, several times the 512 groups a query selects
 FILTER_CAPACITY = 1024
+# The name under which selected_attention is registered with transformers' attention functions
+SELECTED_ATTENTION_NAME = "hmf_selected_attention"
 
 
 if triton is not None:
@@ -161,6 +176,272 @@ if triton is not None:
         tl.store(values + row * CAP + pad, tl.full([CAP], float("-inf"), tl.float32), mask=pad >= count)
         tl.store(indices + row * CAP + pad, tl.full([CAP], 0, tl.int64) + G, mask=pad >= count)
         tl.store(counts + row, count)
+
+
+    @triton.jit
+    def _attention_forward_kernel(
+        Q, K, V, IDX, O, LSE,
+        sqb, sqh, sqm, sqd, skb, skh, skn, skd, svb, svh, svn, svd,
+        sib, sim, sik, sob, soh, som, sod, slb, slh, slm,
+        S, scale,
+        GROUP: tl.constexpr, BLOCK_H: tl.constexpr, BLOCK_N: tl.constexpr, D: tl.constexpr,
+        DOT: tl.constexpr, ACC: tl.constexpr,
+    ):
+        """Attends one query's GROUP heads over its S selected keys, with an online softmax."""
+        m = tl.program_id(0).to(tl.int64)
+        kv_head = tl.program_id(1).to(tl.int64)
+        b = tl.program_id(2).to(tl.int64)
+        hs = tl.arange(0, BLOCK_H)
+        dims = tl.arange(0, D)
+        inside = hs < GROUP
+        heads = kv_head * GROUP + hs
+        q = tl.load(Q + b * sqb + heads[:, None] * sqh + m * sqm + dims[None, :] * sqd, mask=inside[:, None], other=0.0)
+        if not DOT:
+            q = q.to(ACC)
+        largest = tl.full([BLOCK_H], float("-inf"), ACC)
+        total = tl.zeros([BLOCK_H], ACC)
+        acc = tl.zeros([BLOCK_H, D], ACC)
+        for start in range(0, S, BLOCK_N):
+            places = start + tl.arange(0, BLOCK_N)
+            idx = tl.load(IDX + b * sib + m * sim + places * sik, mask=places < S, other=-1).to(tl.int64)
+            valid = idx >= 0
+            rows = tl.where(valid, idx, 0)
+            k = tl.load(K + b * skb + kv_head * skh + rows[:, None] * skn + dims[None, :] * skd, mask=valid[:, None],
+                        other=0.0)
+            v = tl.load(V + b * svb + kv_head * svh + rows[:, None] * svn + dims[None, :] * svd, mask=valid[:, None],
+                        other=0.0)
+            if DOT:
+                s = tl.dot(q, tl.trans(k))
+            else:
+                s = tl.sum(q[:, None, :] * k.to(ACC)[None, :, :], axis=2)
+            s = tl.where(valid[None, :], s * scale, float("-inf"))
+            new_largest = tl.maximum(largest, tl.max(s, 1))
+            shift = tl.where(new_largest == float("-inf"), 0.0, new_largest)
+            alpha = tl.exp(largest - shift)
+            p = tl.exp(s - shift[:, None])
+            total = total * alpha + tl.sum(p, 1)
+            if DOT:
+                acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
+            else:
+                acc = acc * alpha[:, None] + tl.sum(p[:, :, None] * v.to(ACC)[None, :, :], axis=1)
+            largest = new_largest
+        empty = total == 0.0
+        divisor = tl.where(empty, 1.0, total)
+        out = acc / divisor[:, None]
+        tl.store(O + b * sob + heads[:, None] * soh + m * som + dims[None, :] * sod, out.to(O.dtype.element_ty),
+                 mask=inside[:, None])
+        # A query with nothing selected gets zeros, and an infinite log-sum-exp, so that its backward adds nothing
+        lse = tl.where(empty, float("inf"), largest + tl.log(divisor))
+        tl.store(LSE + b * slb + heads * slh + m * slm, lse, mask=inside)
+
+    @triton.jit
+    def _attention_backward_kernel(
+        Q, K, V, IDX, DO, LSE, DELTA, DQ, DK, DV,
+        sqb, sqh, sqm, sqd, skb, skh, skn, skd, svb, svh, svn, svd, sib, sim, sik,
+        sdb, sdh, sdm, sdd, slb, slh, slm, sgb, sgh, sgm, sgd, sab, sah, san, sad,
+        S, scale,
+        GROUP: tl.constexpr, BLOCK_H: tl.constexpr, BLOCK_N: tl.constexpr, D: tl.constexpr,
+        DOT: tl.constexpr, ACC: tl.constexpr,
+    ):
+        """
+        Writes one query's gradient for its GROUP heads, and adds the gradients of its selected keys and values. The
+        strides named sd* are the output gradient's, sl* the log-sum-exp's and delta's, sg* the queries' gradient's,
+        and sa* those of the keys' and values' gradients.
+        """
+        m = tl.program_id(0).to(tl.int64)
+        kv_head = tl.program_id(1).to(tl.int64)
+        b = tl.program_id(2).to(tl.int64)
+        hs = tl.arange(0, BLOCK_H)
+        dims = tl.arange(0, D)
+        inside = hs < GROUP
+        heads = kv_head * GROUP + hs
+        q = tl.load(Q + b * sqb + heads[:, None] * sqh + m * sqm + dims[None, :] * sqd, mask=inside[:, None], other=0.0)
+        do = tl.load(DO + b * sdb + heads[:, None] * sdh + m * sdm + dims[None, :] * sdd, mask=inside[:, None],
+                     other=0.0)
+        lse = tl.load(LSE + b * slb + heads * slh + m * slm, mask=inside, other=float("inf"))
+        delta = tl.load(DELTA + b * slb + heads * slh + m * slm, mask=inside, other=0.0)
+        if not DOT:
+            q = q.to(ACC)
+            do = do.to(ACC)
+        dq = tl.zeros([BLOCK_H, D], ACC)
+        for start in range(0, S, BLOCK_N):
+            places = start + tl.arange(0, BLOCK_N)
+            idx = tl.load(IDX + b * sib + m * sim + places * sik, mask=places < S, other=-1).to(tl.int64)
+            valid = idx >= 0
+            rows = tl.where(valid, idx, 0)
+            k = tl.load(K + b * skb + kv_head * skh + rows[:, None] * skn + dims[None, :] * skd, mask=valid[:, None],
+                        other=0.0)
+            v = tl.load(V + b * svb + kv_head * svh + rows[:, None] * svn + dims[None, :] * svd, mask=valid[:, None],
+                        other=0.0)
+            if DOT:
+                s = tl.dot(q, tl.trans(k))
+            else:
+                k = k.to(ACC)
+                v = v.to(ACC)
+                s = tl.sum(q[:, None, :] * k[None, :, :], axis=2)
+            s = tl.where(valid[None, :], s * scale, float("-inf"))
+            p = tl.exp(s - lse[:, None])
+            if DOT:
+                dv = tl.dot(tl.trans(p.to(do.dtype)), do)
+                dp = tl.dot(do, tl.trans(v))
+            else:
+                dv = tl.sum(p[:, :, None] * do[:, None, :], axis=0)
+                dp = tl.sum(do[:, None, :] * v[None, :, :], axis=2)
+            ds = p * (dp - delta[:, None])
+            if DOT:
+                dq += tl.dot(ds.to(k.dtype), k)
+                dk = tl.dot(tl.trans(ds.to(q.dtype)), q)
+            else:
+                dq += tl.sum(ds[:, :, None] * k[None, :, :], axis=1)
+                dk = tl.sum(ds[:, :, None] * q[:, None, :], axis=0)
+            at = b * sab + kv_head * sah + rows[:, None] * san + dims[None, :] * sad
+            tl.atomic_add(DK + at, dk * scale, mask=valid[:, None])
+            tl.atomic_add(DV + at, dv, mask=valid[:, None])
+        tl.store(DQ + b * sgb + heads[:, None] * sgh + m * sgm + dims[None, :] * sgd, dq * scale, mask=inside[:, None])
+
+
+def _attention_settings(dtype: torch.dtype, group: int):
+    """
+    Whether selected_attention's products use tensor cores, which they do for 16-bit inputs, its block of query
+    heads, and the dtype of its accumulators.
+    """
+    dot = dtype in (torch.bfloat16, torch.float16)
+    block_h = max(16, triton.next_power_of_2(group)) if dot else triton.next_power_of_2(group)
+    return dot, block_h, (tl.float64 if dtype == torch.float64 else tl.float32)
+
+
+def _accumulator_dtype(dtype: torch.dtype) -> torch.dtype:
+    return torch.float64 if dtype == torch.float64 else torch.float32
+
+
+def _checked_selection(query, key, value, indices):
+    """The selection as [batch, queries, selected], after a check of every input's shape, dtype, and device."""
+    if triton is None or not query.is_cuda:
+        raise RuntimeError("selected_attention needs Triton and a CUDA GPU.")
+    if query.dim() != 4 or key.dim() != 4 or key.shape != value.shape:
+        raise ValueError("selected_attention takes a query of [B, Hq, L, D] and a key and value of [B, Hkv, Lk, D].")
+    batch, heads, length, dim = query.shape
+    if key.shape[0] != batch or key.shape[-1] != dim or heads % key.shape[1]:
+        raise ValueError(f"selected_attention: the shapes {tuple(query.shape)} and {tuple(key.shape)} do not match.")
+    if dim & (dim - 1) or dim > 256:
+        raise ValueError(f"selected_attention takes a head size that is a power of 2, at most 256, not {dim}.")
+    if not (query.dtype == key.dtype == value.dtype):
+        raise ValueError("selected_attention takes a query, key, and value of one dtype.")
+    if query.dtype not in (torch.bfloat16, torch.float16, torch.float32, torch.float64):
+        raise ValueError(f"selected_attention does not take {query.dtype}.")
+    if indices.dim() == 4 and indices.shape[1] == 1:
+        indices = indices[:, 0]
+    if indices.dim() != 3 or tuple(indices.shape[:2]) != (batch, length):
+        raise ValueError(f"selected_attention takes indices of [B, L, selected], not {tuple(indices.shape)}.")
+    if indices.dtype not in (torch.int32, torch.int64) or indices.device != query.device:
+        raise ValueError("selected_attention takes int32 or int64 indices on the query's device.")
+    return indices
+
+
+def _attention_forward(query, key, value, indices, scale):
+    """selected_attention's output [B, Hq, L, D] and log-sum-exp [B, Hq, L]."""
+    batch, heads, length, dim = query.shape
+    kv_heads = key.shape[1]
+    group = heads // kv_heads
+    dot, block_h, acc = _attention_settings(query.dtype, group)
+    out = torch.empty((batch, heads, length, dim), dtype=query.dtype, device=query.device)
+    lse = torch.empty((batch, heads, length), dtype=_accumulator_dtype(query.dtype), device=query.device)
+    if length == 0:
+        return out, lse
+    _attention_forward_kernel[(length, kv_heads, batch)](
+        query, key, value, indices, out, lse, *query.stride(), *key.stride(), *value.stride(), *indices.stride(),
+        *out.stride(), *lse.stride(), indices.shape[-1], float(scale),
+        GROUP=group, BLOCK_H=block_h, BLOCK_N=64 if dot else 16, D=dim, DOT=dot, ACC=acc, num_warps=4,
+        num_stages=2 if dot else 3,
+    )
+    return out, lse
+
+
+def _attention_backward(query, key, value, indices, out, lse, grad_out, scale):
+    """The gradients of selected_attention's query, key, and value, in their dtype."""
+    batch, heads, length, dim = query.shape
+    kv_heads = key.shape[1]
+    group = heads // kv_heads
+    dot, block_h, acc = _attention_settings(query.dtype, group)
+    acc_dtype = _accumulator_dtype(query.dtype)
+    grad_out = grad_out.to(query.dtype)
+    delta = (grad_out.to(acc_dtype) * out.to(acc_dtype)).sum(-1).contiguous()
+    dq = torch.empty(query.shape, dtype=acc_dtype, device=query.device)
+    dk = torch.zeros(key.shape, dtype=acc_dtype, device=query.device)
+    dv = torch.zeros(value.shape, dtype=acc_dtype, device=query.device)
+    if length:
+        _attention_backward_kernel[(length, kv_heads, batch)](
+            query, key, value, indices, grad_out, lse, delta, dq, dk, dv,
+            *query.stride(), *key.stride(), *value.stride(), *indices.stride(), *grad_out.stride(), *lse.stride(),
+            *dq.stride(), *dk.stride(), indices.shape[-1], float(scale),
+            GROUP=group, BLOCK_H=block_h, BLOCK_N=64 if dot else 16, D=dim, DOT=dot, ACC=acc, num_warps=4,
+        )
+    return dq.to(query.dtype), dk.to(key.dtype), dv.to(value.dtype)
+
+
+class _SelectedAttention(torch.autograd.Function):
+    """selected_attention with its gradients."""
+
+    @staticmethod
+    def forward(ctx, query, key, value, indices, scale):
+        out, lse = _attention_forward(query, key, value, indices, scale)
+        ctx.save_for_backward(query, key, value, indices, out, lse)
+        ctx.scale = scale
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        query, key, value, indices, out, lse = ctx.saved_tensors
+        dq, dk, dv = _attention_backward(query, key, value, indices, out, lse, grad_out, ctx.scale)
+        return dq, dk, dv, None, None
+
+
+def selected_attention(query, key, value, indices, scale: Optional[float] = None) -> torch.Tensor:
+    """
+    Returns the softmax attention of each query over its selected keys only (see the module's docstring), with its
+    gradients.
+
+    Args:
+        query: The queries, of shape [batch, heads, queries, head_dim], with any strides.
+        key: The keys, of shape [batch, kv_heads, keys, head_dim], where heads is a multiple of kv_heads, as in
+            grouped-query attention.
+        value: The values, of the keys' shape.
+        indices: The positions of the keys each query attends to, of shape [batch, queries, selected] or
+            [batch, 1, queries, selected], the same for every head. A query's positions must be distinct, and may
+            come in any order, with -1 for unused places.
+        scale: The scale of the scores. Defaults to 1 / sqrt(head_dim).
+
+    Returns:
+        The attention, of shape [batch, heads, queries, head_dim] in the query's dtype, and zeros for a query with
+        nothing selected.
+    """
+    indices = _checked_selection(query, key, value, indices)
+    scale = query.shape[-1] ** -0.5 if scale is None else float(scale)
+    if torch.is_grad_enabled() and (query.requires_grad or key.requires_grad or value.requires_grad):
+        return _SelectedAttention.apply(query, key, value, indices, scale)
+    return _attention_forward(query, key, value, indices, scale)[0]
+
+
+def selected_attention_function(module, query, key, value, attention_mask, dropout: float = 0.0, scaling=None,
+                                indices=None, **kwargs):
+    """
+    selected_attention as a transformers attention function, which reads the indexer's selection (indices) instead
+    of a mask, and returns the attention as [batch, queries, heads, head_dim], with no attention weights.
+    """
+    if indices is None:
+        raise ValueError("Selected attention needs the indexer's selection (indices).")
+    if dropout and getattr(module, "training", False):
+        raise ValueError("Selected attention has no dropout.")
+    out = selected_attention(query, key, value, indices, scaling)
+    return out.transpose(1, 2).contiguous(), None
+
+
+def register_selected_attention() -> str:
+    """Registers selected_attention_function with transformers' attention functions, and returns its name."""
+    from transformers import AttentionInterface
+
+    AttentionInterface.register(SELECTED_ATTENTION_NAME, selected_attention_function)
+    return SELECTED_ATTENTION_NAME
 
 
 def _inverse_square_root(head_dim: int) -> float:

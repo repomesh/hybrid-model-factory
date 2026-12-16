@@ -73,6 +73,7 @@ from .cpu_tables import freeze_ngram_tables, ignore_ngram_tables_in_ddp, keep_ng
 from .indexed_attention import (
     install_bidirectional_indexing,
     install_indexer_scores_by_prompt,
+    install_selected_attention,
     install_short_prompt_attention,
     short_prompt_budget,
 )
@@ -649,6 +650,8 @@ class DecisionModel(PreTrainedModel):
                 install_bidirectional_indexing(self.model, config.decision_indexed_attention)
                 # Batches within the indexers' budget attend to the whole prompt, so they skip the indexers
                 install_short_prompt_attention(self.model)
+                # Longer batches can attend over the selected keys only, with the opt-in kernel
+                install_selected_attention(self.model, getattr(config.text_config, "selected_attention_kernel", None))
                 # Longer batches score each prompt alone, with the opt-in faster steps of the selection
                 install_indexer_scores_by_prompt(
                     self.model, getattr(config.text_config, "indexer_scores_by_prompt", None),

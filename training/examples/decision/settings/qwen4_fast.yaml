@@ -19,3 +19,8 @@ indexer_scores_by_prompt:      # each prompt of a batch scored alone, so the ind
   filtered_topk: true          # the top-k over filtered candidates, from 32,768 tokens on
   # query_chunk: 16384         # the queries scored in blocks, which saves memory past 64k tokens. It may change the
                                # last bits of the scores, so it is left off.
+
+### Attention over the selected tokens only, for prompts longer than the budget ###
+selected_attention_kernel:     # each query attends over its selected keys only, not over every key with a dense mask
+  min_length: 6144             # from this padded length on, below which the masked path is faster. The kernel sums
+                               # the attention in another order, so it changes the answers by rounding only.

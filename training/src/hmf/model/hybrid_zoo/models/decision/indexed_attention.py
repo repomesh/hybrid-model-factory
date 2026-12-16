@@ -39,7 +39,9 @@ Beyond the budget, the opt-in indexer_scores_by_prompt setting (install_indexer_
 faster, with the same bits unless it scores the queries in blocks. It scores each prompt of a batch alone, which keeps
 the indexer's product from copying its keys once per query, and can run the product as one GEMM, the relu-sum over the
 heads in one pass, both of them in one pass, the top-k over filtered candidates, and the steps after the top-k in one
-pass. The Triton kernels of these steps are in indexed_attention_kernels.py.
+pass. The opt-in selected_attention_kernel setting (install_selected_attention) then attends over each query's
+selected keys only, rather than over every key with a dense mask of the selection, which changes the answers by
+rounding only. The Triton kernels of these steps are in indexed_attention_kernels.py.
 """
 
 import contextlib
@@ -203,11 +205,24 @@ def _flash_attention_config(config):
     return flash
 
 
+def _no_mask(config, topk_indices, query_states, kv_length):
+    """build_attention_mask_from_topk for the selected-attention kernel, which reads the selection itself."""
+    return None
+
+
+def _selected_attention_config(config):
+    """A copy of an attention layer's config that asks for the selected-attention kernel, as _flash_attention_config."""
+    selected = copy.copy(config)
+    selected._attn_implementation_internal = kernels.register_selected_attention()
+    return selected
+
+
 def _short_prompt_forward(attention: nn.Module, module_name: str, method: Callable) -> Callable:
     """
     Wraps an indexed attention layer's forward so that a batch within its indexer's budget skips the indexer, with
-    flash attention 2 when it comes with the prompts' boundaries (see the module's docstring), and any other batch
-    runs as before.
+    flash attention 2 when it comes with the prompts' boundaries (see the module's docstring). A longer batch runs
+    the selected-attention kernel if install_selected_attention set the layer's shortest length for it, and any other
+    batch runs as before.
     """
     budget = attention.indexer.token_budget
     signature = inspect.signature(method)
@@ -232,6 +247,12 @@ def _short_prompt_forward(attention: nn.Module, module_name: str, method: Callab
                     _replaced(attention, config=_flash_attention_config(attention.config)):
                 return method(*args, **kwargs)
         if length > budget or cache is not None or counts is None:
+            min_length = getattr(attention, "selected_attention_min_length", None)
+            if min_length is not None and cache is None and counts is not None and length >= min_length:
+                # The kernel reads the indexer's selection itself, so the layer builds no mask
+                with _replaced(sys.modules[module_name], build_attention_mask_from_topk=_no_mask), \
+                        _replaced(attention, config=_selected_attention_config(attention.config)):
+                    return method(*args, **kwargs)
             return method(*args, **kwargs)
         mask = prompt_key_mask(counts, batch, length)
         with _replaced(indexer, forward=lambda *_, **__: _PromptSelection(mask)), \
@@ -322,6 +343,40 @@ def install_bidirectional_indexing(backbone: nn.Module, mode: str) -> int:
             count += 1
     return count
 
+
+
+SELECTED_ATTENTION_SETTINGS = ("min_length",)
+
+
+def install_selected_attention(backbone: nn.Module, spec) -> int:
+    """
+    Makes the indexed attention layers of backbone attend beyond their indexers' budget with
+    indexed_attention_kernels.selected_attention (the selected_attention_kernel setting), which reads only each
+    query's selected keys, rather than run SDPA over every key with a dense mask of the selection, and returns the
+    number of layers changed. Within the budget, nothing changes. Its answers differ from the masked path's by
+    rounding only, since it sums the attention in another order.
+
+    Args:
+        backbone: The decision model's backbone, after install_short_prompt_attention.
+        spec: True for every batch longer than the budget, a dict with min_length, the shortest padded length that
+            runs the kernel, below which batches keep the masked path, or None or False for no change.
+    """
+    if not spec:
+        return 0
+    settings = dict(spec) if isinstance(spec, dict) else {}
+    unknown = set(settings) - set(SELECTED_ATTENTION_SETTINGS)
+    if unknown:
+        raise ValueError(f"selected_attention_kernel: unknown settings {sorted(unknown)}.")
+    min_length = int(settings.get("min_length", 0))
+    count = 0
+    for module in backbone.modules():
+        budget = getattr(vars(module).get("forward"), "short_prompt_budget", None)
+        if budget is not None:
+            module.selected_attention_min_length = max(min_length, budget + 1)
+            count += 1
+    if not count:
+        raise ValueError("selected_attention_kernel needs bidirectional indexed attention layers (Qwen4's).")
+    return count
 
 INDEXER_SCORES_SETTINGS = ("query_chunk", "one_gemm", "fused_sum", "fused_gemm", "fused_positions", "filtered_topk")
 # For each shape, and float32 matmul setting, whether one GEMM gives the backbone's product with the same bits

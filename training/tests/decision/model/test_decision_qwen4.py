@@ -693,3 +693,87 @@ def test_indexer_scores_by_prompt_answers_bit_identically(converted, spec):
 def test_indexer_scores_by_prompt_refuses_unknown_settings(converted):
     with pytest.raises(ValueError, match="unknown settings"):
         _answers_with_indexer_scores_by_prompt(converted, {"chunk": 4})
+
+
+def _answers_with_selected_attention(converted, kernel, dtype):
+    """The bidirectional sparse model's log-probabilities, with or without selected_attention_kernel."""
+    config = DecisionConfig.from_pretrained(converted["output_dir"])
+    config.decision_attention = "bidirectional"
+    config.decision_indexed_attention = "sparse"
+    if kernel:
+        config.text_config.selected_attention_kernel = kernel
+    model = AutoModel.from_pretrained(converted["output_dir"], config=config, dtype=dtype).to(DEVICE).eval()
+    layers = [m for m in model.modules() if hasattr(m, "selected_attention_min_length")]
+    assert len(layers) == (sum(t == "indexed_attention" for t in config.text_config.layer_types) if kernel else 0)
+    with torch.no_grad():
+        return model(**_inputs(_encoded(converted))).log_probs.float()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the selected-attention kernel needs a CUDA GPU")
+@pytest.mark.parametrize("dtype,tolerance", [(torch.float32, 1e-5), (torch.bfloat16, 5e-2)])
+def test_selected_attention_kernel_answers_as_the_masked_path(converted, dtype, tolerance):
+    # The test prompt is longer than twice the indexer's budget, so every indexed layer runs beyond it
+    plain = _answers_with_selected_attention(converted, None, dtype)
+    kernel = _answers_with_selected_attention(converted, True, dtype)
+    assert torch.isfinite(kernel).all()
+    assert (plain - kernel).abs().max().item() <= tolerance
+    assert torch.equal(plain.argmax(-1), kernel.argmax(-1))
+
+
+def test_selected_attention_kernel_refuses_unknown_settings(converted):
+    with pytest.raises(ValueError, match="unknown settings"):
+        _answers_with_selected_attention(converted, {"min_len": 4}, torch.float32)
+
+
+def _set_selected_attention(model, on):
+    """Turns selected_attention_kernel on or off in a loaded model, through install_selected_attention's attribute."""
+    for module in model.modules():
+        budget = getattr(vars(module).get("forward"), "short_prompt_budget", None)
+        if budget is not None:
+            if on:
+                module.selected_attention_min_length = budget + 1
+            elif hasattr(module, "selected_attention_min_length"):
+                del module.selected_attention_min_length
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the selected-attention kernel needs a CUDA GPU")
+def test_lora_steps_get_the_same_losses_and_gradients_with_the_selected_attention_kernel(converted):
+    # 20 LoRA steps from one seed, driven by the masked path's gradients. At each step, the same parameters give the
+    # loss and gradients with and without the kernel, since two free runs would diverge from small differences,
+    # whatever their cause.
+    import peft
+    import torch.nn.functional as F
+
+    torch.manual_seed(0)
+    model = _load(converted, "bidirectional", "sparse").train()
+    targets = ["q_proj", "k_proj", "v_proj", "o_proj", "in_proj_qkv"]
+    config = peft.LoraConfig(r=4, lora_alpha=8, target_modules=targets, init_lora_weights=False)
+    model = peft.get_peft_model(model, config)
+    params = [p for p in model.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(params, lr=1e-3)
+    encoded, label = _encoded(converted), torch.tensor([0], device=DEVICE)
+    losses, loss_difference, gradient_difference, flips = [], 0.0, 0.0, 0
+    selections = []
+    for module in model.modules():
+        if type(module).__name__.endswith("QSAIndexer"):
+            module.register_forward_hook(lambda _, __, out: selections.append(out.clone()))
+    for _ in range(20):
+        results = {}
+        for kernel in (True, False):  # the masked path last, so that its gradients drive the step
+            _set_selected_attention(model, kernel)
+            optimizer.zero_grad()
+            torch.manual_seed(len(losses))  # the same dropout masks of the decision head in both passes
+            loss = F.nll_loss(model(**_inputs(encoded)).log_probs, label)
+            loss.backward()
+            results[kernel] = (loss.item(), torch.cat([p.grad.flatten() for p in params]), selections[:])
+            selections.clear()
+        (loss_k, grad_k, selected_k), (loss_m, grad_m, selected_m) = results[True], results[False]
+        losses.append(loss_m)
+        if len(selected_k) == len(selected_m) and all(torch.equal(a, b) for a, b in zip(selected_k, selected_m)):
+            loss_difference = max(loss_difference, abs(loss_k - loss_m))
+            gradient_difference = max(gradient_difference, ((grad_k - grad_m).norm() / grad_m.norm()).item())
+        else:  # a near tie in the indexer's top-k, which a difference in rounding can flip
+            flips += 1
+        optimizer.step()
+    assert losses[-1] < losses[0]
+    assert flips <= 5 and loss_difference <= 1e-4 and gradient_difference <= 5e-3
