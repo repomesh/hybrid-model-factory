@@ -54,6 +54,27 @@ def prompt_path(model_name_or_path: str, adapter_name_or_path: Optional[str] = N
 TOO_LONG = ("shorten", "refuse")
 
 
+def load_model_settings(settings: Union[Dict[str, Any], str, None]) -> Dict[str, Any]:
+    """
+    Model settings as a mapping from setting name to value, from a mapping, YAML text as the command line passes it,
+    or the path of a YAML file, or an empty mapping for None. The settings are set in the backbone's config
+    (text_config) when the model loads, so that, for example, the speed settings of models/decision/ apply to a saved
+    checkpoint without changing it.
+    """
+    if settings is None:
+        return {}
+    if isinstance(settings, str):
+        import yaml
+
+        if os.path.isfile(settings):
+            with open(settings, encoding="utf-8") as f:
+                settings = f.read()
+        settings = yaml.safe_load(settings) or {}
+    if not isinstance(settings, dict) or not all(isinstance(name, str) for name in settings):
+        raise ValueError(f"Model settings must be a mapping from setting name to value, got {settings!r}.")
+    return dict(settings)
+
+
 def save_prompt_settings(
     folder: str,
     prompt_format: str,
@@ -188,6 +209,8 @@ class DecisionPredictor:
         compile_hyper_connections: Whether to compile the backbone's hyper-connections (Qwen4's) with
             torch.compile, which makes large batches faster. A backbone without them is left as it is (see
             models/decision/hyper_connections.py). Defaults to False.
+        model_settings: Settings set in the backbone's config (text_config) when the model loads, as a mapping,
+            YAML text, or a YAML file's path (see load_model_settings). Defaults to None.
     """
 
     def __init__(
@@ -203,6 +226,7 @@ class DecisionPredictor:
         option_labels: str = AUTO,
         dtype: Optional[torch.dtype] = None,
         compile_hyper_connections: bool = False,
+        model_settings: Union[Dict[str, Any], str, None] = None,
     ):
         self.model_name_or_path = model_name_or_path
         self.adapter_name_or_path = adapter_name_or_path
@@ -226,6 +250,7 @@ class DecisionPredictor:
             cuda_graphs=cuda_graphs,
             dtype=dtype,
             compile_hyper_connections=compile_hyper_connections,
+            model_settings=load_model_settings(model_settings),
             **self.prompt_settings,
         )
         if calibration == "auto":

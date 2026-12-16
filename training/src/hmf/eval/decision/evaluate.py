@@ -64,6 +64,7 @@ def evaluate(
     cuda_graphs: bool = False,
     rows_out: Optional[str] = None,
     compile_hyper_connections: bool = False,
+    model_settings: Union[Dict[str, Any], str, None] = None,
 ) -> Dict[str, Any]:
     """
     Evaluates a trained decision model on a data file.
@@ -98,6 +99,8 @@ def evaluate(
         rows_out: A JSON lines file to write each scored row's answer to (see above). Defaults to None.
         compile_hyper_connections: Whether to compile the backbone's hyper-connections (Qwen4's), which leaves a
             backbone without them as it is (see predictor.py). Defaults to False.
+        model_settings: Settings set in the backbone's config when the model loads, as a mapping, YAML text, or a
+            YAML file's path (see predictor.py's load_model_settings). Defaults to None.
 
     Returns:
         The report, with the metrics overall and by kind, task, and confidence band, the temperatures, and
@@ -119,7 +122,7 @@ def evaluate(
     predictor = predictor or DecisionPredictor(
         model_name_or_path, adapter_name_or_path, device=device, prompt_format=prompt_format, force_bos=force_bos,
         max_len=max_len, option_labels=option_labels, calibration=calibration, cuda_graphs=cuda_graphs,
-        compile_hyper_connections=compile_hyper_connections,
+        compile_hyper_connections=compile_hyper_connections, model_settings=model_settings,
     )
     calibrated = predictor.calibration is not None and not raw
     if ordinal_smoothing is None:

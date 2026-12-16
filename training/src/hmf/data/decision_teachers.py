@@ -476,6 +476,9 @@ class DecisionModelTeacher:
         compile_hyper_connections: Whether to compile the backbone's hyper-connections (Qwen4's) for inference,
             which leaves a backbone without them as it is (see models/decision/hyper_connections.py). Defaults to
             False.
+        model_settings: Settings to set in the backbone's config (text_config) before the model is built, such as
+            the speed settings of models/decision/ (see eval/decision/predictor.py's load_model_settings), each
+            logged. The saved checkpoint is not changed. Defaults to None.
     """
 
     def __init__(
@@ -491,21 +494,30 @@ class DecisionModelTeacher:
         cuda_graphs: bool = False,
         option_labels: str = "numbers",
         compile_hyper_connections: bool = False,
+        model_settings: Optional[Dict[str, Any]] = None,
     ):
-        from transformers import AutoModel, AutoTokenizer
+        from transformers import AutoConfig, AutoModel, AutoTokenizer
 
         from ..model.hybrid_zoo.models import model_register  # noqa: F401  # Registers decision models
 
         self.name = model_name_or_path
         self.device = device
         self.tokenizer = AutoTokenizer.from_pretrained(model_name_or_path)
+        config = AutoConfig.from_pretrained(model_name_or_path)
+        if model_settings:  # set before the model is built, which is when the settings are read
+            text_config = getattr(config, "text_config", None)
+            if text_config is None:
+                raise ValueError(f"{model_name_or_path} has no text_config to apply model settings to.")
+            for name, value in model_settings.items():
+                logger.info_rank0(f"Model setting {name}: {value!r} (saved: {getattr(text_config, name, None)!r}).")
+                setattr(text_config, name, value)
         if cuda_graphs and attn_implementation is None:
-            from transformers import AutoConfig
-
             from ..eval.decision.graphs import attention_for_graphs
 
-            attn_implementation = attention_for_graphs(AutoConfig.from_pretrained(model_name_or_path))
+            attn_implementation = attention_for_graphs(config)
         attention = {"attn_implementation": attn_implementation} if attn_implementation is not None else {}
+        if model_settings:  # with settings, the model is built from the changed config, otherwise from its own
+            attention["config"] = config
         model = AutoModel.from_pretrained(model_name_or_path, dtype=dtype or _default_dtype(device), **attention)
         if adapter_name_or_path is not None:
             from peft import PeftModel

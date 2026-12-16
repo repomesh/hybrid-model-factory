@@ -513,6 +513,7 @@ def serve(
     device: Optional[str] = None,
     cuda_graphs: bool = False,
     compile_hyper_connections: bool = False,
+    model_settings: Optional[Union[Dict[str, Any], str]] = None,
 ) -> None:
     """
     Serves a trained decision model on 127.0.0.1.
@@ -550,6 +551,9 @@ def serve(
             attention, and records the graph of every prompt length up to max_len at startup. Defaults to False.
         compile_hyper_connections: Whether to compile the backbone's hyper-connections (Qwen4's), which makes large
             batches faster. A backbone without them is left as it is (see predictor.py). Defaults to False.
+        model_settings: Settings set in the backbone's config when the model loads, as YAML text or a YAML file's
+            path (see predictor.py's load_model_settings), such as the speed settings of models/decision/.
+            Defaults to None.
     """
     if not is_loopback(host):
         raise ValueError(
@@ -562,7 +566,7 @@ def serve(
     predictor = DecisionPredictor(
         model_name_or_path, adapter_name_or_path, device=device, prompt_format=prompt_format, force_bos=force_bos,
         max_len=max_len, option_labels=option_labels, calibration=calibration, cuda_graphs=cuda_graphs,
-        compile_hyper_connections=compile_hyper_connections,
+        compile_hyper_connections=compile_hyper_connections, model_settings=model_settings,
     )
     graphs = predictor.model.graphs
     if graphs is not None:

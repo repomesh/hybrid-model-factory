@@ -1,7 +1,11 @@
 """
-Tests for the one-kernel expansion of int8 weights (models/decision/int8_kernels.py) and its use by int8 linear
-layers (linear_q35, models/decision/quantized.py). The kernel's weights and the layers' outputs are compared bitwise
-with PyTorch's expansion, at edge sizes and at the sizes of Qwen4's int8 layers. They need a GPU and Triton.
+Tests for the one-kernel expansions of quantized weights (models/decision/quantized_kernels.py), compared bitwise with
+PyTorch's expansions. They need a GPU and Triton.
+
+    - int8 weights, and their use by int8 linear layers (linear_q35, models/decision/quantized.py), at edge sizes and
+      at the sizes of Qwen4's int8 layers.
+    - NF4 weights (experts_nf4_expand_kernel), with scales in bfloat16 and decoded from 8 bits, and the shapes the
+      kernel refuses.
 """
 
 import pytest
@@ -48,16 +52,16 @@ def _bitwise_equal(got: torch.Tensor, expected: torch.Tensor) -> bool:
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("shape", SHAPES)
-def test_kernel_expands_weights_bitwise_as_torch(shape, dtype):
-    from hmf.model.hybrid_zoo.models.decision.int8_kernels import expand_int8
+def test_expand_int8_gives_the_same_bits_as_torch(shape, dtype):
+    from hmf.model.hybrid_zoo.models.decision.quantized_kernels import expand_int8
 
     codes, scales = _codes_and_scales(shape, dtype)
     got = expand_int8(codes, scales)
     assert got.shape == codes.shape and _bitwise_equal(got, _torch_expansion(codes, scales))
 
 
-def test_kernel_refuses_what_it_cannot_expand_bitwise():
-    from hmf.model.hybrid_zoo.models.decision.int8_kernels import expand_int8
+def test_expand_int8_refuses_what_it_cannot_expand_bitwise():
+    from hmf.model.hybrid_zoo.models.decision.quantized_kernels import expand_int8
 
     codes, scales = _codes_and_scales((4, 16), torch.bfloat16)
     with pytest.raises(ValueError, match="bfloat16 or float32"):
@@ -108,7 +112,7 @@ def test_int8_layer_answers_bitwise_as_with_torch_expansion(shape, tokens, bias,
 
 
 def test_int8_layer_runs_kernel_only_where_it_is_bitwise(monkeypatch):
-    import hmf.model.hybrid_zoo.models.decision.int8_kernels as kernels
+    import hmf.model.hybrid_zoo.models.decision.quantized_kernels as kernels
 
     calls = []
     original = kernels.expand_int8
@@ -153,3 +157,41 @@ def test_int8_layer_records_in_cuda_graph_and_replays_new_inputs_and_weights():
         finally:
             torch.cuda.set_sync_debug_mode("default")
         assert _bitwise_equal(recorded, layer(static))
+
+
+# NF4 weights
+
+
+def _nf4_codes_and_scales(experts, outputs, inputs, group, seed=SEED, s8=False):
+    """Random NF4 codes, two per byte, and their group scales, in bfloat16 or decoded from 8 bits."""
+    generator = torch.Generator(device="cuda").manual_seed(seed)
+    shape = (experts, outputs, inputs // 2)
+    packed = torch.randint(0, 256, shape, generator=generator, device="cuda").to(torch.uint8)
+    scales = torch.rand(experts, outputs, inputs // group, generator=generator, device="cuda") * 0.02
+    if s8:  # experts_int4_s8: scales decoded from 8-bit codes, as quantized._decoded_scales does
+        codes = torch.randint(0, 256, scales.shape, generator=generator, device="cuda").to(torch.uint8)
+        offset_and_step = torch.rand(experts, outputs, 2, generator=generator, device="cuda").to(torch.bfloat16) * 1e-3
+        return packed, (offset_and_step[..., :1] + codes.float() * offset_and_step[..., 1:]).to(torch.bfloat16)
+    return packed, scales.to(torch.bfloat16)
+
+
+@pytest.mark.parametrize("experts,outputs,inputs,group", [(4, 1024, 2048, 32), (4, 2048, 512, 32), (3, 7, 64, 16)])
+@pytest.mark.parametrize("s8", [False, True])
+def test_expand_nf4_gives_the_same_bits(experts, outputs, inputs, group, s8):
+    from hmf.model.hybrid_zoo.models.decision.quantized import _nf4_levels, dequantize_nf4
+    from hmf.model.hybrid_zoo.models.decision.quantized_kernels import expand_nf4
+
+    packed, scales = _nf4_codes_and_scales(experts, outputs, inputs, group, seed=inputs, s8=s8)
+    levels = _nf4_levels(scales)
+    assert torch.equal(expand_nf4(packed, scales, levels), dequantize_nf4(packed, scales, levels))
+
+
+def test_expand_nf4_refuses_what_it_does_not_take():
+    from hmf.model.hybrid_zoo.models.decision.quantized import _nf4_levels
+    from hmf.model.hybrid_zoo.models.decision.quantized_kernels import expand_nf4, nf4_takes
+
+    packed, scales = _nf4_codes_and_scales(2, 4, 48, 16)  # 48 input channels, not a power of 2
+    assert not nf4_takes(packed, scales)
+    with pytest.raises(ValueError):
+        expand_nf4(packed, scales, _nf4_levels(scales))
+    assert not nf4_takes(packed, scales.float())
