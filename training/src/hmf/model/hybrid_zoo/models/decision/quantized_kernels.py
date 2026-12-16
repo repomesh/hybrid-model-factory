@@ -10,6 +10,10 @@ Triton kernels that expand quantized weights in one pass, for the settings of qu
 In PyTorch, an expansion takes several kernels, each of which reads and writes the whole weight. Each kernel here
 reads the codes and scales once and writes the expanded weight once.
 
+One more kernel, rotate_to_fp8, converts the rotated inputs of FP8 projections (linear_rot with linear_rot_kernel) to
+FP8 per token in one pass. Its block products (tl.dot) add in another order than PyTorch's matrix product, so it
+agrees with the PyTorch rotation within rounding, not bit for bit.
+
 All give the same bits as PyTorch's expansion, so the layers' outputs do too:
 
     - int8: the codes convert exactly to float32, and the kernel multiplies them by the scales in float32 and rounds
@@ -42,6 +46,8 @@ INT8_SCALE_DTYPES = (torch.bfloat16, torch.float32)
 NF4_ELEMENTS_PER_PROGRAM = 4096  # weights per program, so a program expands 4096 / I rows of I weights
 FP8_BYTES_PER_PROGRAM = 4096  # bytes of codes per program of nf4_to_fp8's kernel along rows
 FP8_TILE_ROWS, FP8_TILE_BYTES = 32, 128  # the tiles of nf4_to_fp8's kernel over rows and columns
+ROTATION_TILE_MAX_ROWS = 2048  # inputs of at most this many rows rotate in tiles, and larger ones by blocks of rows
+ROTATION_ROWS = 64  # rows per program of rotate_to_fp8's kernels
 
 
 if triton is not None:
@@ -132,6 +138,61 @@ if triton is not None:
         values = tl.reshape(tl.join(low, high), (R, 2 * CB)).to(tl.float8e4nv, fp_downcast_rounding="rtne")
         written = tl.program_id(1) * 2 * CB + tl.arange(0, 2 * CB)
         tl.store(out + rows[:, None] * (2 * ROW_BYTES) + written[None, :], values, mask=keep[:, None])
+
+    @triton.jit
+    def _rotate_rows(X, D, H, Q, S, M, I, sx, sq, B: tl.constexpr, BM: tl.constexpr):
+        """
+        Rotates and converts BM whole rows in two passes over them: each row's largest magnitude, then its codes.
+        """
+        rows = tl.program_id(0) * BM + tl.arange(0, BM)
+        keep = rows < M
+        block = tl.arange(0, B)
+        h = tl.load(H + block[:, None] * B + block[None, :])
+        largest = tl.zeros([BM], dtype=tl.float32)
+        for j in range(0, I, B):
+            x = tl.load(X + rows[:, None] * sx + j + block[None, :], mask=keep[:, None], other=0.0)
+            d = tl.load(D + j + block)
+            y = tl.dot(x * d[None, :], h).to(tl.bfloat16).to(tl.float32)
+            largest = tl.maximum(largest, tl.max(tl.abs(y), 1))
+        scale = tl.maximum(largest / 448.0, 1e-12)
+        tl.store(S + rows, scale, mask=keep)
+        for j in range(0, I, B):
+            x = tl.load(X + rows[:, None] * sx + j + block[None, :], mask=keep[:, None], other=0.0)
+            d = tl.load(D + j + block)
+            y = tl.dot(x * d[None, :], h).to(tl.bfloat16).to(tl.float32)
+            tl.store(Q + rows[:, None] * sq + j + block[None, :], (y / scale[:, None]).to(tl.float8e4nv),
+                     mask=keep[:, None])
+
+    @triton.jit
+    def _rotate_tiles(X, D, H, Y, P, M, I, nb, sx, B: tl.constexpr, BM: tl.constexpr):
+        """Rotates a tile of BM rows by one block of B inputs into Y, and writes the tile's largest magnitudes to P."""
+        rows = tl.program_id(0) * BM + tl.arange(0, BM)
+        keep = rows < M
+        block = tl.arange(0, B)
+        j = tl.program_id(1) * B
+        h = tl.load(H + block[:, None] * B + block[None, :])
+        x = tl.load(X + rows[:, None] * sx + j + block[None, :], mask=keep[:, None], other=0.0)
+        d = tl.load(D + j + block)
+        y = tl.dot(x * d[None, :], h).to(tl.bfloat16)
+        tl.store(Y + rows[:, None] * I + j + block[None, :], y, mask=keep[:, None])
+        tl.store(P + rows * nb + tl.program_id(1), tl.max(tl.abs(y.to(tl.float32)), 1), mask=keep)
+
+    @triton.jit
+    def _convert_tiles(Y, P, Q, S, M, I, nb, sq, B: tl.constexpr, BM: tl.constexpr, NBP: tl.constexpr):
+        """Converts a tile of rotated inputs to FP8 with its rows' scales, from all the rows' tiles' magnitudes."""
+        rows = tl.program_id(0) * BM + tl.arange(0, BM)
+        keep = rows < M
+        block = tl.arange(0, B)
+        j = tl.program_id(1) * B
+        tiles = tl.arange(0, NBP)
+        largest = tl.load(P + rows[:, None] * nb + tiles[None, :], mask=keep[:, None] & (tiles[None, :] < nb),
+                          other=0.0)
+        scale = tl.maximum(tl.max(largest, 1) / 448.0, 1e-12)
+        if tl.program_id(1) == 0:
+            tl.store(S + rows, scale, mask=keep)
+        y = tl.load(Y + rows[:, None] * I + j + block[None, :], mask=keep[:, None], other=0.0).to(tl.float32)
+        tl.store(Q + rows[:, None] * sq + j + block[None, :], (y / scale[:, None]).to(tl.float8e4nv),
+                 mask=keep[:, None])
 
 
 def expand_int8(codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
@@ -241,3 +302,51 @@ def nf4_to_fp8(packed: torch.Tensor, scales: torch.Tensor, levels: torch.Tensor,
             *arguments, n_bytes, ROW_BYTES=row_bytes, GROUP_BYTES=group_bytes, EIGHT_BIT=eight_bit,
             BLOCK=FP8_BYTES_PER_PROGRAM)
     return out
+
+
+def rotate_to_fp8(x: torch.Tensor, signs: torch.Tensor, hadamard: torch.Tensor):
+    """
+    An input rotated as quantized.rotate does, (x * signs) in blocks of B times hadamard, and converted to FP8 per row
+    as quantized.fp8_quantize_rows does, in one pass, within rounding (see the module's docstring). Inputs of at most
+    ROTATION_TILE_MAX_ROWS rows rotate in tiles of one block, which write the rotated input once, and larger ones in
+    whole rows, which rotate each twice.
+
+    Args:
+        x: The input rows, bfloat16 of shape [M, I], on a GPU.
+        signs: The rotation's signs, of shape [I].
+        hadamard: The normalized Hadamard matrix of size B, bfloat16 of shape [B, B], where B divides I and is a power
+            of 2 of at least 16.
+
+    Returns:
+        The rows' float8 e4m3 codes, of shape [M, I], and their scales, float32 of shape [M, 1].
+    """
+    block = hadamard.shape[0]
+    if triton is None or not x.is_cuda or x.dtype != torch.bfloat16 or x.dim() != 2:
+        raise ValueError("rotate_to_fp8 needs bfloat16 rows [M, I] on a GPU with Triton.")
+    rows, inputs = x.shape
+    if block < 16 or block & (block - 1) or inputs % block or signs.shape != (inputs,):
+        raise ValueError(f"rotate_to_fp8: blocks of {block} and signs of shape {tuple(signs.shape)} do not fit "
+                         f"inputs of width {inputs}.")
+    if x.stride(1) != 1:
+        x = x.contiguous()
+    signs = signs.to(torch.bfloat16).contiguous()
+    hadamard = hadamard.to(torch.bfloat16).contiguous()
+    codes = torch.empty(rows, inputs, device=x.device, dtype=torch.float8_e4m3fn)
+    scales = torch.empty(rows, 1, device=x.device, dtype=torch.float32)
+    if not rows:
+        return codes, scales
+    if rows > ROTATION_TILE_MAX_ROWS:
+        _rotate_rows[(triton.cdiv(rows, ROTATION_ROWS),)](
+            x, signs, hadamard, codes, scales, rows, inputs, x.stride(0), codes.stride(0), B=block, BM=ROTATION_ROWS,
+            num_warps=8)
+        return codes, scales
+    blocks = inputs // block
+    padded = 1 << (blocks - 1).bit_length()
+    rotated = torch.empty(rows, inputs, device=x.device, dtype=torch.bfloat16)
+    largest = torch.empty(rows, blocks, device=x.device, dtype=torch.float32)
+    grid = (triton.cdiv(rows, ROTATION_ROWS), blocks)
+    _rotate_tiles[grid](x, signs, hadamard, rotated, largest, rows, inputs, blocks, x.stride(0), B=block,
+                        BM=ROTATION_ROWS, num_warps=4)
+    _convert_tiles[grid](rotated, largest, codes, scales, rows, inputs, blocks, codes.stride(0), B=block,
+                         BM=ROTATION_ROWS, NBP=padded, num_warps=4)
+    return codes, scales

@@ -8,6 +8,8 @@ PyTorch's expansions. They need a GPU and Triton.
       kernel refuses.
     - NF4 weights expanded to FP8 (linear_int4_fp8), with scales in bfloat16 and in 8 bits, in tiles and row by row,
       at edge sizes and at the sizes of the Gemma 4 31B's projections.
+    - Rotated inputs converted to FP8 (linear_rot_kernel), compared with PyTorch's rotation and conversion within
+      rounding, in tiles and by rows, and the inputs the kernel refuses.
 """
 
 import pytest
@@ -270,3 +272,45 @@ def test_nf4_to_fp8_refuses_what_it_does_not_take():
         nf4_to_fp8(packed, scales[:, :3], levels, inverses)
     with pytest.raises(ValueError, match="8-bit scales"):
         nf4_to_fp8(packed, scales, levels, inverses, torch.zeros(4, 2, device="cuda"))
+
+
+# Rotated inputs converted to FP8
+
+
+# (rows, inputs, block): tiles up to 2,048 rows, then whole rows, at the 31B's widths (hidden, attention output of a
+# full layer, and MLP), and small blocks
+ROTATION_SHAPES = [(1, 5376, 128), (350, 5376, 128), (2048, 16384, 128), (2049, 5376, 128), (4100, 21504, 128),
+                   (37, 64, 16), (3000, 256, 64)]
+
+
+@pytest.mark.parametrize("rows,inputs,block", ROTATION_SHAPES)
+def test_rotate_to_fp8_agrees_with_torch_rotation_and_conversion(rows, inputs, block):
+    from hmf.model.hybrid_zoo.models.decision.quantized import fp8_quantize_rows, hadamard, rotate
+    from hmf.model.hybrid_zoo.models.decision.quantized_kernels import rotate_to_fp8
+
+    generator = torch.Generator(device="cuda").manual_seed(rows)
+    x = torch.randn(rows, inputs, generator=generator, device="cuda").to(torch.bfloat16) * 3
+    x[:, 7] *= 40  # an outlier channel, which the rotation spreads
+    signs = (torch.randint(0, 2, (inputs,), generator=generator, device="cuda") * 2 - 1).to(torch.bfloat16)
+    expected_codes, expected_scales = fp8_quantize_rows(rotate(x, signs, block))
+    codes, scales = rotate_to_fp8(x, signs, hadamard(block, x))
+    assert codes.dtype == torch.float8_e4m3fn and codes.shape == (rows, inputs) and scales.shape == (rows, 1)
+    torch.testing.assert_close(scales, expected_scales, rtol=1e-2, atol=0)
+    # Codes differ only where the rotation's rounding moves a value across a code boundary
+    assert (codes.view(torch.uint8) == expected_codes.view(torch.uint8)).float().mean() > 0.97
+    torch.testing.assert_close(codes.float() * scales, expected_codes.float() * expected_scales, rtol=0.15, atol=1e-3)
+
+
+def test_rotate_to_fp8_refuses_what_it_does_not_take():
+    from hmf.model.hybrid_zoo.models.decision.quantized import hadamard
+    from hmf.model.hybrid_zoo.models.decision.quantized_kernels import rotate_to_fp8
+
+    x = torch.randn(4, 64, device="cuda", dtype=torch.bfloat16)
+    signs = torch.ones(64, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="on a GPU"):
+        rotate_to_fp8(x.cpu(), signs.cpu(), hadamard(16, x.cpu()))
+    with pytest.raises(ValueError, match="on a GPU"):
+        rotate_to_fp8(x.float(), signs, hadamard(16, x))
+    for block in (8, 128):  # smaller than a block product takes, and wider than the inputs
+        with pytest.raises(ValueError, match="do not fit"):
+            rotate_to_fp8(x, signs, hadamard(block, x))

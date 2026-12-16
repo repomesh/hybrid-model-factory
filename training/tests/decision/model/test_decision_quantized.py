@@ -1,6 +1,7 @@
 """
 Tests for weights stored in 4 or 8 bits (models/decision/quantized.py), on tiny random Qwen4 and Qwen3.5 mixture of
-experts decision models in bfloat16, and for dense projections in FP8 and NF4 on a tiny random Gemma 4. Each test
+experts decision models in bfloat16, and for dense projections in FP8 and NF4, with rotated inputs or without, on a
+tiny random Gemma 4. Each test
 quantizes a model's weights with a reference encoder written here, and compares the quantized model with the same
 model whose weights are the decoded values. The tests run on a GPU if there is one, else on the CPU; the graph
 runner's need a GPU and the flash_attn package, and the FP8 products a GPU of compute capability 8.9 or higher.
@@ -81,13 +82,13 @@ def _text_config(family: str, **settings):
     return transformers.Qwen3_5MoeTextConfig(**QWEN35_TEXT, **settings)
 
 
-def _model(family="qwen4", settings=None, ngram="gpu") -> DecisionModel:
-    """The tiny decision model in bfloat16, the same random weights for every call, with these settings."""
+def _model(family="qwen4", settings=None, ngram="gpu", dtype=torch.bfloat16, device=DEVICE) -> DecisionModel:
+    """The tiny decision model in dtype on device, the same random weights for every call, with these settings."""
     config = DecisionConfig(text_config=_text_config(family, **(settings or {})), decision_head_dim=16,
                             decision_attention="causal" if family == "gemma4" else "bidirectional",
                             decision_ngram_device="cpu" if ngram == "cpu" and family == "qwen4" else None)
     torch.manual_seed(SEED)
-    return DecisionModel(config).eval().to(DEVICE, torch.bfloat16)
+    return DecisionModel(config).eval().to(device, dtype)
 
 
 def _encode_nf4(weight: torch.Tensor):
@@ -225,7 +226,7 @@ def test_settings_change_exactly_the_modules_they_name():
     assert counts == {"experts_int4": 4, "experts_int4_s8": 4, "experts_nf4_fused": 0, "experts_nf4_w4a16": 0,
                       "experts_nf4_expand_kernel": 0, "linear_q35": 1 * 4 + 3 * 5 + 4 * (3 + 6),
                       "embed_int8": 1, "linear_fp8_sel": 0, "linear_int4": 0, "linear_int4_s8": 0, "linear_fp8": 0,
-                      "linear_fp8_share": 0, "linear_int4_fp8": 0}
+                      "linear_fp8_share": 0, "linear_int4_fp8": 0, "linear_rot": 0}
     for name, module in quantized.model.named_modules():
         if name.endswith(("mlp.gate", "shared_expert_gate")):
             assert module.weight.dtype == torch.bfloat16, name
@@ -246,7 +247,7 @@ def test_model_without_settings_is_unchanged():
     assert install_quantized_weights(model.model, model.config.text_config) == {
         "experts_int4": 0, "experts_int4_s8": 0, "experts_nf4_fused": 0, "experts_nf4_w4a16": 0,
         "experts_nf4_expand_kernel": 0, "linear_q35": 0, "embed_int8": 0, "linear_fp8_sel": 0, "linear_int4": 0,
-        "linear_int4_s8": 0, "linear_fp8": 0, "linear_fp8_share": 0, "linear_int4_fp8": 0}
+        "linear_int4_s8": 0, "linear_fp8": 0, "linear_fp8_share": 0, "linear_int4_fp8": 0, "linear_rot": 0}
     assert all(parameter.is_floating_point() for parameter in model.parameters())
 
 
@@ -615,3 +616,143 @@ def test_nf4_fp8_row_scales_are_computed_once(monkeypatch):
     modules = dict(quantized.named_modules())
     for name, (_, (_, row_scales)) in decoded.items():
         torch.testing.assert_close(modules[name].fp8_row_scales[0][0], row_scales.float(), rtol=0, atol=0)
+
+
+# Rotated inputs of dense projections, on a tiny Gemma 4
+
+
+ROTATION_BLOCK = 16
+
+
+def _rotated(model) -> dict:
+    return {name: module for name, module in model.model.named_modules() if "rot_d" in module._parameters}
+
+
+@torch.no_grad()
+def _rotated_pair():
+    """
+    The tiny Gemma 4 in float32 on the CPU with rotated inputs, each group of rotated projections with random signs
+    (one group shares its rotated input, so its projections store the same signs) and each weight W stored as
+    W diag(signs) H, from float64, and the same model without rotation. In bfloat16, the rotated
+    weights' and inputs' rounding would change the answers more than the rotation's checks should allow, and a GPU
+    may multiply float32 in TF32.
+    """
+    from hmf.model.hybrid_zoo.models.decision.quantized import hadamard
+
+    rotated = _model("gemma4", {"linear_rot": ROTATION_BLOCK}, dtype=torch.float32, device="cpu")
+    plain = _model("gemma4", dtype=torch.float32, device="cpu")
+    # Every weight but the signs from the plain model, whatever the weights' initialization drew
+    missing, unexpected = rotated.load_state_dict(plain.state_dict(), strict=False)
+    assert not unexpected and all(name.endswith(".rot_d") for name in missing)
+    reference = dict(plain.model.named_modules())
+    generator = torch.Generator().manual_seed(SEED)
+    matrix = hadamard(ROTATION_BLOCK, torch.empty(0, dtype=torch.float64))
+    group_signs = {}
+    for name, module in _rotated(rotated).items():
+        weight = reference[name].weight.double()
+        outputs, inputs = weight.shape
+        if module.rotation_group not in group_signs:
+            group_signs[module.rotation_group] = (torch.randint(0, 2, (inputs,), generator=generator) * 2 - 1).double()
+        signs = group_signs[module.rotation_group]
+        stored = (weight * signs).reshape(outputs, inputs // ROTATION_BLOCK, ROTATION_BLOCK) @ matrix
+        module.weight.copy_(stored.reshape(outputs, inputs))
+        module.rot_d.copy_(signs)
+    return rotated, plain
+
+
+def test_rotation_settings_change_exactly_the_projections_they_name():
+    model = _model("gemma4", {"linear_rot": ROTATION_BLOCK})
+    names = sorted(_rotated(model))
+    # q, k, v, gate, up, and down on every layer, and o only on layer 4, the one full-attention layer
+    assert len(names) == 5 * 6 + 1
+    assert [n for n in names if n.endswith("o_proj")] == ["layers.4.self_attn.o_proj"]
+    for name, module in _rotated(model).items():
+        assert module.rot_d.dtype == torch.bfloat16 and module.rot_d.shape == (module.in_features,), name
+    counts = install_quantized_weights(_model("gemma4").model, model.config.text_config)
+    assert counts["linear_rot"] == 31
+
+
+def test_rotation_settings_are_refused_where_they_do_not_apply():
+    with pytest.raises(ValueError, match="power of 2"):
+        _model("gemma4", {"linear_rot": 12})
+    with pytest.raises(ValueError, match="do not fit"):
+        _model("gemma4", {"linear_rot": 128})  # wider than the 64 inputs of q
+    with pytest.raises(ValueError, match="must be triton"):
+        _model("gemma4", {"linear_rot": ROTATION_BLOCK, "linear_rot_kernel": "cuda"})
+    with pytest.raises(ValueError, match="needs rotated inputs"):
+        _model("gemma4", {"linear_rot_kernel": "triton"})
+    with pytest.raises(ValueError, match="needs shared FP8 inputs"):
+        _model("gemma4", {"linear_fp8": True, "linear_rot": ROTATION_BLOCK, "linear_rot_kernel": "triton"})
+    with pytest.raises(ValueError, match="multiply in FP8"):
+        _model("gemma4", {"linear_rot": ROTATION_BLOCK, "linear_rot_kernel": "triton"})
+
+
+def test_rotation_keeps_norms_and_is_undone_by_rotating_again():
+    from hmf.model.hybrid_zoo.models.decision.quantized import rotate
+
+    torch.manual_seed(SEED)
+    x = torch.randn(3, 5, 64, dtype=torch.float64)
+    signs = (torch.randint(0, 2, (64,)) * 2 - 1).double()
+    torch.testing.assert_close(rotate(rotate(x, signs, ROTATION_BLOCK), torch.ones(64, dtype=torch.float64),
+                                      ROTATION_BLOCK) * signs, x)
+    torch.testing.assert_close(rotate(x, signs, ROTATION_BLOCK).norm(dim=-1), x.norm(dim=-1))
+
+
+def test_rotated_model_answers_as_its_unrotated_weights(monkeypatch):
+    import hmf.model.hybrid_zoo.models.decision.quantized as quantized_module
+
+    rotated, plain = _rotated_pair()
+    # Each rotated projection alone gives its unrotated product
+    reference = dict(plain.model.named_modules())
+    torch.manual_seed(SEED)
+    with torch.no_grad():
+        for name, module in _rotated(rotated).items():
+            x = torch.randn(2, 7, module.in_features)
+            torch.testing.assert_close(module(x), reference[name](x), rtol=0, atol=1e-5,
+                                       msg=lambda message, name=name: f"{name}: {message}")
+    batch = {key: value.cpu() for key, value in _batch([40, 23, 9], [3, 5, 2]).items()}
+    expected = _log_probs(plain, batch)
+    calls = []
+    rotate = quantized_module.rotate
+    monkeypatch.setattr(quantized_module, "rotate", lambda *a: (calls.append(1), rotate(*a))[1])
+    # Within float32 rounding
+    torch.testing.assert_close(_log_probs(rotated, batch), expected, rtol=0, atol=1e-4)
+    # Per layer, q, k, and v share one rotation, gate and up another, and down its own, and o on layer 4 one more
+    assert len(calls) == 5 * 3 + 1
+
+
+@needs_fp8
+@pytest.mark.parametrize("form", ["fp8", "nf4"])
+def test_rotation_kernel_answers_as_torch_rotation_within_rounding(form, monkeypatch):
+    pytest.importorskip("triton")
+    import hmf.model.hybrid_zoo.models.decision.quantized as quantized_module
+    import hmf.model.hybrid_zoo.models.decision.quantized_kernels as kernels
+
+    stored = {"linear_fp8": True} if form == "fp8" else {**NF4_PROJECTIONS["s8"], "linear_int4_fp8": True}
+    settings = {**stored, "linear_fp8_share": True, "linear_rot": ROTATION_BLOCK}
+    torch_rotation, _ = _nf4_model(settings)
+    generator = torch.Generator().manual_seed(SEED)
+    with torch.no_grad():
+        group_signs = {}
+        for module in _rotated(torch_rotation).values():
+            group = module.rotation_group
+            if group not in group_signs:
+                group_signs[group] = torch.randint(0, 2, module.rot_d.shape, generator=generator) * 2 - 1
+            module.rot_d.copy_(group_signs[group])
+    kernel = _model("gemma4", {**settings, "linear_rot_kernel": "triton"})
+    kernel.load_state_dict(torch_rotation.state_dict())  # strict: the kernel adds no state_dict entry
+    batch = _batch([40, 23, 9], [3, 5, 2])
+    expected = _log_probs(torch_rotation, batch)
+    calls, conversions = [], []
+    original = kernels.rotate_to_fp8
+    monkeypatch.setattr(kernels, "rotate_to_fp8", lambda *a: (calls.append(1), original(*a))[1])
+    compiled = quantized_module._compiled_fp8_quantize_rows
+
+    def counted():
+        convert = compiled()
+        return lambda x: (conversions.append(1), convert(x))[1]
+
+    monkeypatch.setattr(quantized_module, "_compiled_fp8_quantize_rows", counted)
+    torch.testing.assert_close(_log_probs(kernel, batch), expected, rtol=0, atol=0.1)
+    # The kernel converts each group's rotated input once, and only o on the 4 sliding layers converts its own input
+    assert len(calls) == 5 * 3 + 1 and len(conversions) == 4

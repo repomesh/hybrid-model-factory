@@ -32,6 +32,14 @@ Each is turned on by a setting of the backbone's config (text_config), and every
                                 once, with the same bits
     linear_int4_fp8: true       the NF4 projections expanded to FP8 in one Triton kernel on a GPU (see
                                 quantized_kernels.py), and multiplied in FP8 as with linear_fp8_sel (with linear_int4)
+    linear_rot: B               the inputs of the decoder layers' q, k, v, gate, up, and down projections, and of o
+                                on full-attention layers, rotated in blocks of B (see rotate), for checkpoints whose
+                                weights were rotated the other way, so that the products are unchanged
+    linear_rot_kernel: triton   the rotated inputs of FP8 projections converted to FP8 in one Triton kernel on a GPU
+                                (see quantized_kernels.py), with linear_rot and linear_fp8_share
+
+A config with linear_rot may also give rot_fold_vo, which records how its weights were rotated and changes nothing
+here.
 
 Each setting replaces the parameters it covers by their stored form before the checkpoint loads, so that loading
 fills them, and changes the forward of their module. Most expand their weights first, then run the module's own
@@ -55,6 +63,8 @@ The stored forms, by parameter (E experts, O output and I input channels):
     linear_int4       weight uint8 [O, I / 2], codes as experts_int4's; weight_s [O, I / G], the scale of each group
     linear_int4_s8    weight_s uint8 [O, I / G], the scales' codes; weight_s2 int32 [O, 2], the float32 bits of each
                       row's offset and step, so that a scale is offset + code * step in float32
+    linear_rot        rot_d bfloat16 [I], the signs of the rotation of each rotated projection's input, added to its
+                      weight's stored form
     embed_int8        weight int8 [V, H]; weight_s [V], each row's scale
 
 where <name> is gate_up_proj or down_proj, the stacked experts' two weights (as Qwen3.5's, Qwen3.6's and Qwen4's
@@ -765,6 +775,136 @@ def nf4_linears_in_fp8(backbone: nn.Module, enabled: bool) -> int:
     return count
 
 
+_HADAMARD: Dict[tuple, torch.Tensor] = {}
+
+
+def hadamard(block: int, like: torch.Tensor) -> torch.Tensor:
+    """
+    The normalized Hadamard matrix of size block (Sylvester's, symmetric and orthogonal), in like's dtype and on its
+    device, made once for each.
+    """
+    key = (block, like.device, like.dtype)
+    if key not in _HADAMARD:
+        matrix = torch.ones(1, 1, dtype=torch.float64)
+        while matrix.shape[0] < block:
+            matrix = torch.cat([torch.cat([matrix, matrix], 1), torch.cat([matrix, -matrix], 1)], 0)
+        _HADAMARD[key] = (matrix / float(block) ** 0.5).to(device=like.device, dtype=like.dtype)
+    return _HADAMARD[key]
+
+
+def rotate(x: torch.Tensor, signs: torch.Tensor, block: int) -> torch.Tensor:
+    """
+    x rotated (linear_rot): x times signs, then each block of block inputs times the normalized Hadamard matrix of
+    that size, in x's dtype. A checkpoint stores each rotated projection's weight W as W diag(signs) H, so that it
+    gives W x for the rotated input, since H is its own inverse.
+    """
+    shape = x.shape
+    rotated = (x * signs.to(x.dtype)).reshape(-1, shape[-1] // block, block) @ hadamard(block, x)
+    return rotated.reshape(shape)
+
+
+class SharedRotation:
+    """
+    The last input that a model's rotated projections rotated, with its rotation, so that the projections of one
+    group (q, k, and v, or gate and up), which share an input and store the same signs, rotate it once. An input is
+    recognized as the same tensor at the same version, for the same group.
+    """
+
+    def __init__(self):
+        self.last = None
+
+    def get(self, x: torch.Tensor, group):
+        last = self.last
+        return last[3] if last is not None and last[0] is x and last[1] == x._version and last[2] == group else None
+
+    def put(self, x: torch.Tensor, group, rotated: torch.Tensor) -> None:
+        self.last = (x, x._version, group, rotated)
+
+
+# The rotated projections of a decoder layer, by group: the attention's q, k, and v, its o on full-attention layers
+# only, the MLP's gate and up, and its down
+ROTATION_GROUPS = (("qkv", "self_attn", ("q_proj", "k_proj", "v_proj")), ("o", "self_attn", ("o_proj",)),
+                   ("gate_up", "mlp", ("gate_proj", "up_proj")), ("down", "mlp", ("down_proj",)))
+
+
+def rotated_forward(linear: nn.Linear, forward: Callable, x: torch.Tensor) -> torch.Tensor:
+    """
+    The forward of a rotated projection (linear_rot), which runs its previous forward on its rotated input, rotated
+    once per group (SharedRotation). With linear_rot_kernel, an FP8 projection with a shared FP8 input instead puts
+    the codes of its rotated input in that slot under the input itself (quantized_kernels.rotate_to_fp8), so that its
+    previous forward finds them.
+    """
+    shared = getattr(linear, "fp8_shared_input", None)
+    if linear.rotation_kernel and shared is not None and x.is_cuda and x.dtype == torch.bfloat16:
+        if shared.get(x) is None:
+            from .quantized_kernels import rotate_to_fp8
+
+            shared.put(x, rotate_to_fp8(x.reshape(-1, x.shape[-1]), linear.rot_d, hadamard(linear.rotation_block, x)))
+        return forward(x)
+    rotated = linear.rotation_slot.get(x, linear.rotation_group)
+    if rotated is None:
+        rotated = rotate(x, linear.rot_d, linear.rotation_block)
+        linear.rotation_slot.put(x, linear.rotation_group, rotated)
+    return forward(rotated)
+
+
+def _multiplies_in_fp8(linear: nn.Linear) -> bool:
+    """Whether a projection's forward multiplies in FP8 (linear_fp8, linear_fp8_sel, or linear_int4_fp8)."""
+    return getattr(linear.forward, "func", None) in (fp8_forward, nf4_fp8_forward)
+
+
+def rotated_inputs(backbone: nn.Module, block: Optional[int], kernel: Optional[str] = None) -> int:
+    """
+    Rotates the inputs of backbone's projections in ROTATION_GROUPS (linear_rot, see rotate), adding each one's signs
+    (rot_d, which loading fills), and returns the number of projections changed. It runs after every other setting of
+    the projections, whose forwards it wraps.
+
+    Args:
+        backbone: The decision model's backbone, before its checkpoint loads.
+        block: The size of the rotation's blocks, a power of 2 that divides each rotated projection's inputs, or None
+            or 0 for no change.
+        kernel: "triton" to convert the rotated inputs of FP8 projections to FP8 in one kernel (linear_rot_kernel),
+            which needs shared FP8 inputs (linear_fp8_share), or None.
+    """
+    if kernel not in (None, "triton"):
+        raise ValueError(f"linear_rot_kernel must be triton, got {kernel!r}.")
+    if not block:
+        if kernel:
+            raise ValueError("linear_rot_kernel needs rotated inputs (linear_rot).")
+        return 0
+    block = int(block)
+    if block < 1 or block & (block - 1):
+        raise ValueError(f"linear_rot must be a power of 2, got {block}.")
+    slot = SharedRotation()
+    count = in_fp8_count = 0
+    for index, layer in enumerate(getattr(backbone, "layers", [])):
+        for group, parent_name, names in ROTATION_GROUPS:
+            parent = getattr(layer, parent_name, None)
+            if parent is None or (group == "o" and getattr(parent, "is_sliding", True)):
+                continue
+            for name in names:
+                linear = getattr(parent, name, None)
+                if not isinstance(linear, nn.Linear):
+                    continue
+                if linear.in_features % block:
+                    raise ValueError(f"linear_rot: blocks of {block} do not fit layer {index}'s {name} of "
+                                     f"{linear.in_features} inputs.")
+                in_fp8 = _multiplies_in_fp8(linear)
+                if kernel and in_fp8 and getattr(linear, "fp8_shared_input", None) is None:
+                    raise ValueError("linear_rot_kernel needs shared FP8 inputs (linear_fp8_share).")
+                weight = linear._parameters["weight"]
+                linear.register_parameter("rot_d", nn.Parameter(
+                    torch.ones(linear.in_features, dtype=torch.bfloat16, device=weight.device), requires_grad=False))
+                linear.rotation_block, linear.rotation_group, linear.rotation_slot = block, (index, group), slot
+                linear.rotation_kernel = bool(kernel) and in_fp8
+                linear.forward = functools.partial(rotated_forward, linear, linear.forward)
+                count += 1
+                in_fp8_count += in_fp8
+    if kernel and not in_fp8_count:
+        raise ValueError("linear_rot_kernel needs rotated projections that multiply in FP8, and the backbone has none.")
+    return count
+
+
 def install_quantized_weights(backbone: nn.Module, text_config) -> Dict[str, int]:
     """
     Stores backbone's weights in the forms its config's settings name (see the module's docstring), and returns the
@@ -790,5 +930,7 @@ def install_quantized_weights(backbone: nn.Module, text_config) -> Dict[str, int
         "linear_fp8": fp8_linears(backbone, getattr(text_config, "linear_fp8", False)),
         "linear_fp8_share": fp8_shared_inputs(backbone, getattr(text_config, "linear_fp8_share", False)),
         "linear_int4_fp8": nf4_linears_in_fp8(backbone, getattr(text_config, "linear_int4_fp8", False)),
+        "linear_rot": rotated_inputs(backbone, getattr(text_config, "linear_rot", None),
+                                     getattr(text_config, "linear_rot_kernel", None)),
         "embed_int8": int8_embedding(backbone, getattr(text_config, "embed_int8", False)),
     }
