@@ -6,6 +6,8 @@ PyTorch's expansions. They need a GPU and Triton.
       at the sizes of Qwen4's int8 layers.
     - NF4 weights (experts_nf4_expand_kernel), with scales in bfloat16 and decoded from 8 bits, and the shapes the
       kernel refuses.
+    - NF4 weights expanded to FP8 (linear_int4_fp8), with scales in bfloat16 and in 8 bits, in tiles and row by row,
+      at edge sizes and at the sizes of the Gemma 4 31B's projections.
 """
 
 import pytest
@@ -195,3 +197,76 @@ def test_expand_nf4_refuses_what_it_does_not_take():
     with pytest.raises(ValueError):
         expand_nf4(packed, scales, _nf4_levels(scales))
     assert not nf4_takes(packed, scales.float())
+
+
+# NF4 weights expanded to FP8
+
+
+# (outputs, inputs, group): tiles with a partial last tile of rows, then the 31B's q and down projections, then row by
+# row for rows of bytes that do not split into whole tiles (100 bytes) or tiles that do not hold whole groups (48
+# bytes a group), and a single row
+FP8_SHAPES = [(33, 512, 32), (8192, 5376, 32), (5376, 21504, 32), (7, 200, 8), (5, 768, 96), (1, 64, 16)]
+
+
+def _nf4_fp8_inputs(outputs, inputs, group, eight_bit, seed=SEED):
+    """
+    Random NF4 codes, two per byte, and their group scales, in bfloat16 over several orders of magnitude, or as
+    8-bit codes with each row's offset and step in float32.
+    """
+    generator = torch.Generator(device="cuda").manual_seed(seed)
+    packed = torch.randint(0, 256, (outputs, inputs // 2), generator=generator, device="cuda").to(torch.uint8)
+    groups = (outputs, inputs // group)
+    if eight_bit:
+        codes = torch.randint(0, 256, groups, generator=generator, device="cuda").to(torch.uint8)
+        offset_and_step = torch.rand(outputs, 2, generator=generator, device="cuda") * torch.tensor([1e-2, 1e-4],
+                                                                                                    device="cuda")
+        return packed, codes, offset_and_step
+    magnitude = torch.empty(groups, device="cuda").uniform_(-12, 0, generator=generator).exp2()
+    return packed, magnitude.to(torch.bfloat16), None
+
+
+def _nf4_fp8_reference(packed, scales, offset_and_step):
+    """
+    The FP8 codes of NF4 weights and the inverses of their row scales, in PyTorch: each weight is
+    bf16(level * scale) from float32 levels, divided by its row's scale (the row's largest magnitude over 448, in
+    bfloat16) and clamped to e4m3's range.
+    """
+    from hmf.model.hybrid_zoo.models.decision.quantized import NF4_LEVELS
+
+    levels = torch.tensor(NF4_LEVELS, device="cuda")
+    codes = torch.stack((packed & 15, packed >> 4), dim=-1).reshape(packed.shape[0], -1).long()
+    if offset_and_step is not None:
+        scales = (offset_and_step[:, :1].double() + scales.double() * offset_and_step[:, 1:].double()).float()
+    group = codes.shape[1] // scales.shape[1]
+    weights = (levels[codes] * scales.float().repeat_interleave(group, 1)).to(torch.bfloat16).float()
+    row_scales = (weights.abs().amax(1) / 448.0).clamp_min(1e-12).to(torch.bfloat16)
+    inverses = 1.0 / row_scales.float()
+    return (weights * inverses[:, None]).clamp(-448, 448).to(torch.float8_e4m3fn), inverses
+
+
+@pytest.mark.parametrize("outputs,inputs,group", FP8_SHAPES)
+@pytest.mark.parametrize("eight_bit", [False, True], ids=["bf16_scales", "8_bit_scales"])
+def test_nf4_to_fp8_gives_the_same_bits_as_torch(outputs, inputs, group, eight_bit):
+    from hmf.model.hybrid_zoo.models.decision.quantized import NF4_LEVELS
+    from hmf.model.hybrid_zoo.models.decision.quantized_kernels import nf4_to_fp8
+
+    packed, scales, offset_and_step = _nf4_fp8_inputs(outputs, inputs, group, eight_bit, seed=inputs)
+    expected, inverses = _nf4_fp8_reference(packed, scales, offset_and_step)
+    levels = torch.tensor(NF4_LEVELS, device="cuda")
+    got = nf4_to_fp8(packed, scales, levels, inverses, offset_and_step)
+    assert got.dtype == torch.float8_e4m3fn and got.shape == (outputs, inputs)
+    assert torch.equal(got.view(torch.uint8), expected.view(torch.uint8))
+
+
+def test_nf4_to_fp8_refuses_what_it_does_not_take():
+    from hmf.model.hybrid_zoo.models.decision.quantized import NF4_LEVELS
+    from hmf.model.hybrid_zoo.models.decision.quantized_kernels import nf4_to_fp8
+
+    packed, scales, _ = _nf4_fp8_inputs(4, 64, 16, False)
+    levels, inverses = torch.tensor(NF4_LEVELS, device="cuda"), torch.ones(4, device="cuda")
+    with pytest.raises(ValueError, match="on a GPU"):
+        nf4_to_fp8(packed.cpu(), scales.cpu(), levels.cpu(), inverses.cpu())
+    with pytest.raises(ValueError, match="do not fit"):
+        nf4_to_fp8(packed, scales[:, :3], levels, inverses)
+    with pytest.raises(ValueError, match="8-bit scales"):
+        nf4_to_fp8(packed, scales, levels, inverses, torch.zeros(4, 2, device="cuda"))

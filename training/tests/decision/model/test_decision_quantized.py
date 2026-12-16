@@ -1,8 +1,9 @@
 """
 Tests for weights stored in 4 or 8 bits (models/decision/quantized.py), on tiny random Qwen4 and Qwen3.5 mixture of
-experts decision models in bfloat16. Each test quantizes a model's weights with a reference encoder written here, and
-compares the quantized model with the same model whose weights are the decoded values. The tests run on a GPU if
-there is one, else on the CPU; the graph runner's need a GPU and the flash_attn package.
+experts decision models in bfloat16, and for dense projections in FP8 and NF4 on a tiny random Gemma 4. Each test
+quantizes a model's weights with a reference encoder written here, and compares the quantized model with the same
+model whose weights are the decoded values. The tests run on a GPU if there is one, else on the CPU; the graph
+runner's need a GPU and the flash_attn package, and the FP8 products a GPU of compute capability 8.9 or higher.
 """
 
 import pytest
@@ -223,7 +224,8 @@ def test_settings_change_exactly_the_modules_they_name():
     # the shared expert (3), and the two hyper-connections' projections (6)
     assert counts == {"experts_int4": 4, "experts_int4_s8": 4, "experts_nf4_fused": 0, "experts_nf4_w4a16": 0,
                       "experts_nf4_expand_kernel": 0, "linear_q35": 1 * 4 + 3 * 5 + 4 * (3 + 6),
-                      "embed_int8": 1, "linear_fp8_sel": 0, "linear_fp8": 0, "linear_fp8_share": 0}
+                      "embed_int8": 1, "linear_fp8_sel": 0, "linear_int4": 0, "linear_int4_s8": 0, "linear_fp8": 0,
+                      "linear_fp8_share": 0, "linear_int4_fp8": 0}
     for name, module in quantized.model.named_modules():
         if name.endswith(("mlp.gate", "shared_expert_gate")):
             assert module.weight.dtype == torch.bfloat16, name
@@ -243,8 +245,8 @@ def test_model_without_settings_is_unchanged():
     model = _model("qwen4")
     assert install_quantized_weights(model.model, model.config.text_config) == {
         "experts_int4": 0, "experts_int4_s8": 0, "experts_nf4_fused": 0, "experts_nf4_w4a16": 0,
-        "experts_nf4_expand_kernel": 0, "linear_q35": 0, "embed_int8": 0, "linear_fp8_sel": 0, "linear_fp8": 0,
-        "linear_fp8_share": 0}
+        "experts_nf4_expand_kernel": 0, "linear_q35": 0, "embed_int8": 0, "linear_fp8_sel": 0, "linear_int4": 0,
+        "linear_int4_s8": 0, "linear_fp8": 0, "linear_fp8_share": 0, "linear_int4_fp8": 0}
     assert all(parameter.is_floating_point() for parameter in model.parameters())
 
 
@@ -433,8 +435,9 @@ def test_fp8_selection_refuses_what_it_does_not_name(entry):
 def test_fp8_model_answers_close_to_its_decoded_weights():
     quantized, decoded = _fp8_pair({"linear_fp8": True})
     batch = _batch([40, 23, 9], [3, 5, 2])
-    # Rows with fewer options than the batch's widest have -inf for the missing ones, in both models alike
-    torch.testing.assert_close(_log_probs(quantized, batch), _log_probs(decoded, batch), rtol=0, atol=0.2)  # the inputs' rounding to FP8
+    # Rows with fewer options than the batch's widest have -inf for the missing ones, in both models alike, and the
+    # tolerance is for the inputs' rounding to FP8
+    torch.testing.assert_close(_log_probs(quantized, batch), _log_probs(decoded, batch), rtol=0, atol=0.2)
 
 
 @needs_fp8
@@ -457,3 +460,158 @@ def test_shared_fp8_inputs_are_converted_once_with_the_same_bits(monkeypatch):
     torch.testing.assert_close(_log_probs(shared, batch), expected, rtol=0, atol=0)
     # Per layer, q, k, and v share one conversion, o another, gate and up one more, and down its own
     assert len(calls) == 5 * 4
+
+
+# Dense projections in NF4, on a tiny Gemma 4
+
+
+NF4_PROJECTIONS = {"plain": {"linear_int4": GROUP}, "s8": {"linear_int4": GROUP, "linear_int4_s8": "a8"}}
+
+
+def _encode_nf4_projection(weight: torch.Tensor, eight_bit: bool):
+    """
+    A projection's weight [O, I] in NF4 (_encode_nf4), with its scales in 8 bits if eight_bit, as the checkpoint
+    stores them, and the weights they decode to: in bfloat16 without FP8, and as FP8 codes with their row scales.
+    """
+    packed, scales = (tensor[0] for tensor in _encode_nf4(weight.unsqueeze(0)))
+    stored = {"weight": packed, "weight_s": scales}
+    if eight_bit:
+        codes, offset_and_step = _encode_scales_8bit(scales)
+        stored = {"weight": packed, "weight_s": codes, "weight_s2": offset_and_step.view(torch.int32)}
+        scales = (offset_and_step[:, :1].double() + codes.double() * offset_and_step[:, 1:].double()).float()
+    levels = torch.tensor(NF4_LEVELS, device=weight.device)
+    indices = torch.stack((packed & 15, packed >> 4), dim=-1).reshape(packed.shape[0], -1).long()
+    scales = scales.repeat_interleave(indices.shape[1] // scales.shape[1], 1)
+    # Without FP8, float32 levels times the decoded float32 scales, or bfloat16 levels times bfloat16 scales
+    if eight_bit:
+        bf16 = (levels[indices] * scales).to(torch.bfloat16)
+    else:
+        bf16 = levels.to(torch.bfloat16)[indices] * scales
+    # For FP8, always from float32 levels
+    weights = (levels[indices] * scales.float()).to(torch.bfloat16).float()
+    row_scales = (weights.abs().amax(1) / 448.0).clamp_min(1e-12).to(torch.bfloat16)
+    fp8 = (weights * (1.0 / row_scales.float())[:, None]).clamp(-448, 448).to(torch.float8_e4m3fn)
+    return stored, bf16, (fp8.view(torch.uint8), row_scales)
+
+
+@torch.no_grad()
+def _nf4_model(settings):
+    """
+    The tiny Gemma 4 with these settings, its NF4 projections filled with the encoded weights of the random model,
+    and their FP8 ones with _encode_fp8's, and for each NF4 projection by name, its decoded weights
+    (_encode_nf4_projection).
+    """
+    model, reference = _model("gemma4", settings), dict(_model("gemma4").named_modules())
+    decoded = {}
+    for name, module in model.named_modules():
+        if isinstance(module, nn.Linear) and module.weight.dtype == torch.uint8:
+            if module.weight_s.dim() == 1:
+                codes, scales, _ = _encode_fp8(reference[name].weight)
+                module.weight.copy_(codes)
+                module.weight_s.copy_(scales)
+                continue
+            stored, bf16, fp8 = _encode_nf4_projection(reference[name].weight, "weight_s2" in module._parameters)
+            for key, value in stored.items():
+                module._parameters[key].copy_(value)
+            decoded[name] = bf16, fp8
+    return model, decoded
+
+
+def test_nf4_projection_settings_change_exactly_the_projections_they_name():
+    settings = {"linear_fp8_sel": ["1"], **NF4_PROJECTIONS["s8"], "linear_fp8": True, "linear_int4_fp8": True}
+    model = _model("gemma4", settings)
+    counts = install_quantized_weights(_model("gemma4").model, model.config.text_config)
+    # Layer 1 stays in FP8, and the other 4 layers' 7 projections are in NF4, which linear_fp8 then leaves
+    assert (counts["linear_fp8_sel"], counts["linear_int4"], counts["linear_int4_s8"], counts["linear_fp8"],
+            counts["linear_int4_fp8"]) == (7, 28, 28, 0, 28)
+    for name, module in model.model.named_modules():
+        if not (isinstance(module, nn.Linear) and module.weight.dtype == torch.uint8):
+            continue
+        outputs, inputs = module.out_features, module.in_features
+        if ".1." in name:
+            assert module.weight.shape == (outputs, inputs) and module.weight_s.shape == (outputs,), name
+            continue
+        assert module.weight.shape == (outputs, inputs // 2), name
+        assert module.weight_s.dtype == torch.uint8 and module.weight_s.shape == (outputs, inputs // GROUP), name
+        assert module.weight_s2.dtype == torch.int32 and module.weight_s2.shape == (outputs, 2), name
+    plain = _model("gemma4", NF4_PROJECTIONS["plain"])
+    scales = [m.weight_s for m in plain.modules() if isinstance(m, nn.Linear) and m.weight.dtype == torch.uint8]
+    assert len(scales) == 35 and all(s.dtype == torch.bfloat16 for s in scales)
+
+
+def test_nf4_projection_settings_are_refused_where_they_do_not_apply():
+    with pytest.raises(ValueError, match="a8 or u8"):
+        _model("gemma4", {"linear_int4": GROUP, "linear_int4_s8": "b8"})
+    with pytest.raises(ValueError, match="needs NF4 projections"):
+        _model("gemma4", {"linear_int4_s8": "a8"})
+    with pytest.raises(ValueError, match="needs NF4 projections"):
+        _model("gemma4", {"linear_int4_fp8": True})
+    for group in (3, 48):  # odd, and not dividing 64 inputs
+        with pytest.raises(ValueError, match="does not fit"):
+            _model("gemma4", {"linear_int4": group})
+
+
+@pytest.mark.parametrize("form", list(NF4_PROJECTIONS))
+def test_nf4_projections_answer_exactly_as_their_decoded_weights(form):
+    quantized, decoded = _nf4_model(NF4_PROJECTIONS[form])
+    reference = _model("gemma4")
+    modules = dict(reference.named_modules())
+    with torch.no_grad():
+        for name, (bf16, _) in decoded.items():
+            modules[name].weight.copy_(bf16)
+    batch = _batch([40, 23, 9], [3, 5, 2])
+    torch.testing.assert_close(_log_probs(quantized, batch), _log_probs(reference, batch), rtol=0, atol=0)
+
+
+@needs_fp8
+@pytest.mark.parametrize("share", [False, True], ids=["own_inputs", "shared_inputs"])
+@pytest.mark.parametrize("form", list(NF4_PROJECTIONS))
+def test_nf4_projections_in_fp8_answer_bitwise_as_fp8_projections_of_their_codes(form, share, monkeypatch):
+    # Layer 1 stays in FP8 with its own codes, and every NF4 projection's FP8 weight and row scales are what the
+    # reference computes from its codes, so a model with plain FP8 projections of those gives the same bits
+    import hmf.model.hybrid_zoo.models.decision.quantized as quantized_module
+
+    sharing = {"linear_fp8_share": True} if share else {}
+    quantized, decoded = _nf4_model({"linear_fp8_sel": ["1"], **NF4_PROJECTIONS[form], "linear_int4_fp8": True,
+                                     **sharing})
+    reference = _model("gemma4", {"linear_fp8": True, **sharing})
+    modules = dict(reference.named_modules())
+    with torch.no_grad():
+        for name, module in quantized.named_modules():
+            if isinstance(module, nn.Linear) and module.weight.dtype == torch.uint8:
+                codes, scales = decoded[name][1] if name in decoded else (module.weight, module.weight_s)
+                modules[name].weight.copy_(codes)
+                modules[name].weight_s.copy_(scales)
+    batch = _batch([40, 23, 9], [3, 5, 2])
+    expected = _log_probs(reference, batch)
+    calls = []
+    compiled = quantized_module._compiled_fp8_quantize_rows
+
+    def counted():
+        convert = compiled()
+        return lambda x: (calls.append(1), convert(x))[1]
+
+    monkeypatch.setattr(quantized_module, "_compiled_fp8_quantize_rows", counted)
+    torch.testing.assert_close(_log_probs(quantized, batch), expected, rtol=0, atol=0)
+    # With shared inputs, per layer, q, k, and v share one conversion, o another, gate and up one more, and down its
+    # own; without, each of the 7 projections converts its own
+    assert len(calls) == 5 * (4 if share else 7)
+
+
+@needs_fp8
+def test_nf4_fp8_row_scales_are_computed_once(monkeypatch):
+    import hmf.model.hybrid_zoo.models.decision.quantized as quantized_module
+
+    quantized, decoded = _nf4_model({**NF4_PROJECTIONS["s8"], "linear_int4_fp8": True})
+    calls = []
+    rows = quantized_module._nf4_linear_rows
+    monkeypatch.setattr(quantized_module, "_nf4_linear_rows", lambda *a: (calls.append(1), rows(*a))[1])
+    batch = _batch([40, 23], [3, 2])
+    first = _log_probs(quantized, batch)
+    # One step of NF4_EXPANSION_ROWS rows for each of the 35 projections, at the first forward only
+    assert len(calls) == 35
+    torch.testing.assert_close(_log_probs(quantized, batch), first, rtol=0, atol=0)
+    assert len(calls) == 35
+    modules = dict(quantized.named_modules())
+    for name, (_, (_, row_scales)) in decoded.items():
+        torch.testing.assert_close(modules[name].fp8_row_scales[0][0], row_scales.float(), rtol=0, atol=0)

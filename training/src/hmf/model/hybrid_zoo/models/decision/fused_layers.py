@@ -12,10 +12,10 @@ Steps of Qwen4's layers fused into single Triton passes, each turned on by an op
 Each pass reads its inputs once and writes its output once, where PyTorch writes and reads back an intermediate
 tensor for every operation. Each computes every value as those operations do, which takes care in three places.
 Triton folds a round trip such as x.to(bfloat16).to(float32) into x, so each bfloat16 rounding that PyTorch makes is
-written with integer operations (_round_bf16). A sum gives PyTorch's bits only if it adds in PyTorch's order, which
-for the weighted sum of 8 experts is (p0 + p4), (p1 + p5), (p2 + p6), (p3 + p7), then left to right, and for the mean
-over 128 values is 32 lanes of 4 consecutive values, which are then halved. And exp, rsqrt, and division are those of
-PyTorch's CUDA kernels (libdevice's, with IEEE division), without fused multiply-adds.
+written with integer operations (round_bf16 of quantized_kernels.py). A sum gives PyTorch's bits only if it adds in
+PyTorch's order, which for the weighted sum of 8 experts is (p0 + p4), (p1 + p5), (p2 + p6), (p3 + p7), then left to
+right, and for the mean over 128 values is 32 lanes of 4 consecutive values, which are then halved. And exp, rsqrt,
+and division are those of PyTorch's CUDA kernels (libdevice's, with IEEE division), without fused multiply-adds.
 
 Every fused step checks what it takes, which is bfloat16 or float32 inputs on a GPU with Triton, without gradients,
 and runs PyTorch's operations otherwise. Several of them rewrite a forward of transformers 5.26's Qwen4, so that they
@@ -34,6 +34,8 @@ try:
     import triton
     import triton.language as tl
     from triton.language.extra.cuda import libdevice
+
+    from .quantized_kernels import round_bf16 as _round_bf16
 except ImportError:  # pragma: no cover
     triton = None
 
@@ -52,13 +54,6 @@ _ROUTER_LINES = (
 
 
 if triton is not None:
-
-    @triton.jit
-    def _round_bf16(x):
-        """Rounds float32 x to the nearest bfloat16, ties to even, and returns it as float32."""
-        bits = x.to(tl.uint32, bitcast=True)
-        bits = (bits + 0x7FFF + ((bits >> 16) & 1)) & 0xFFFF0000
-        return bits.to(tl.float32, bitcast=True)
 
     @triton.jit
     def _inject_kernel(HY, H, W, O, shy, sh, sw, so, HC: tl.constexpr, D: tl.constexpr, BLOCK: tl.constexpr):

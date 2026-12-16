@@ -1,14 +1,16 @@
 """
-Triton kernels that expand quantized weights to bfloat16 in one pass, for the settings of quantized.py:
+Triton kernels that expand quantized weights in one pass, for the settings of quantized.py:
 
     - expand_int8, for the int8 weights of linear layers (linear_q35), on every GPU call;
     - expand_nf4, for the NF4 weights of experts (experts_int4), when a call expands every expert, with
-      experts_nf4_expand_kernel.
+      experts_nf4_expand_kernel;
+    - nf4_to_fp8, for the NF4 weights of dense projections (linear_int4) multiplied in FP8 (linear_int4_fp8), which
+      it expands to float8 e4m3 codes, on every call.
 
 In PyTorch, an expansion takes several kernels, each of which reads and writes the whole weight. Each kernel here
 reads the codes and scales once and writes the expanded weight once.
 
-Both give the same bits as PyTorch's expansion, so the layers' outputs do too:
+All give the same bits as PyTorch's expansion, so the layers' outputs do too:
 
     - int8: the codes convert exactly to float32, and the kernel multiplies them by the scales in float32 and rounds
       each product once to bfloat16. PyTorch rounds each product once too, since it multiplies two bfloat16 tensors
@@ -17,6 +19,11 @@ Both give the same bits as PyTorch's expansion, so the layers' outputs do too:
     - NF4: each weight is bf16(level * scale), the product of two bfloat16 numbers, which is exact in float32 and
       rounded once, as PyTorch's bfloat16 multiply rounds it. The 8-bit scales of experts_int4_s8 are decoded by
       PyTorch first, as without the kernel.
+    - NF4 to FP8: each weight is e4m3(clamp(bf16(level * scale) * inverse row scale, -448, 448)), with float32
+      levels, rounded to the nearest code with ties to even. Triton folds a round trip such as
+      x.to(bfloat16).to(float32) into x, so the bfloat16 rounding is written with integer operations (round_bf16).
+      With 8-bit scales (linear_int4_s8), each group's scale is the fused multiply-add code * step + offset in
+      float32, decoded in the kernel.
 
 The module imports without Triton, so that quantized.py can ask what the kernels take (nf4_takes) on any machine.
 """
@@ -33,9 +40,18 @@ except ImportError:  # pragma: no cover
 INT8_BLOCK = 2048
 INT8_SCALE_DTYPES = (torch.bfloat16, torch.float32)
 NF4_ELEMENTS_PER_PROGRAM = 4096  # weights per program, so a program expands 4096 / I rows of I weights
+FP8_BYTES_PER_PROGRAM = 4096  # bytes of codes per program of nf4_to_fp8's kernel along rows
+FP8_TILE_ROWS, FP8_TILE_BYTES = 32, 128  # the tiles of nf4_to_fp8's kernel over rows and columns
 
 
 if triton is not None:
+
+    @triton.jit
+    def round_bf16(x):
+        """Rounds float32 x to the nearest bfloat16, ties to even, and returns it as float32."""
+        bits = x.to(tl.uint32, bitcast=True)
+        bits = (bits + 0x7FFF + ((bits >> 16) & 1)) & 0xFFFF0000
+        return bits.to(tl.float32, bitcast=True)
 
     @triton.jit
     def _expand_int8(codes, scales, out, columns, BLOCK: tl.constexpr):
@@ -61,6 +77,61 @@ if triton is not None:
         scale = scale.to(tl.float32)
         weights = tl.interleave((low * scale).to(tl.bfloat16), (high * scale).to(tl.bfloat16))
         tl.store(out + rows[:, None] * I + tl.arange(0, I)[None, :], weights, mask=keep[:, None])
+
+    @triton.jit
+    def _fp8_codes(levels, codes, scale, inverse):
+        """The e4m3 values of the low and high codes of each byte, as float32 clamped to e4m3's range."""
+        low = round_bf16(tl.load(levels + (codes & 15).to(tl.int32)) * scale)
+        high = round_bf16(tl.load(levels + (codes >> 4).to(tl.int32)) * scale)
+        low = tl.minimum(tl.maximum(low * inverse, -448.0), 448.0)
+        high = tl.minimum(tl.maximum(high * inverse, -448.0), 448.0)
+        return low, high
+
+    @triton.jit
+    def _nf4_to_fp8_rows(packed, scales, offset_and_step, levels, inverse_row_scales, out, n_bytes,
+                         ROW_BYTES: tl.constexpr, GROUP_BYTES: tl.constexpr, EIGHT_BIT: tl.constexpr,
+                         BLOCK: tl.constexpr):
+        """Expands BLOCK consecutive bytes of codes, of any rows, to two e4m3 codes each."""
+        at = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        keep = at < n_bytes
+        codes = tl.load(packed + at, mask=keep, other=0)
+        row = at // ROW_BYTES
+        scale = tl.load(scales + at // GROUP_BYTES, mask=keep, other=0).to(tl.float32)
+        if EIGHT_BIT:
+            offset = tl.load(offset_and_step + 2 * row, mask=keep, other=0.0)
+            step = tl.load(offset_and_step + 2 * row + 1, mask=keep, other=0.0)
+            scale = tl.fma(scale, step, offset)
+        inverse = tl.load(inverse_row_scales + row, mask=keep, other=1.0)
+        low, high = _fp8_codes(levels, codes, scale, inverse)
+        values = tl.reshape(tl.join(low, high), (2 * BLOCK,)).to(tl.float8e4nv, fp_downcast_rounding="rtne")
+        written = 2 * tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, 2 * BLOCK)
+        tl.store(out + written, values, mask=written < 2 * n_bytes)
+
+    @triton.jit
+    def _nf4_to_fp8_tiles(packed, scales, offset_and_step, levels, inverse_row_scales, out, rows_total,
+                          ROW_BYTES: tl.constexpr, GROUP_BYTES: tl.constexpr, EIGHT_BIT: tl.constexpr,
+                          R: tl.constexpr, CB: tl.constexpr):
+        """
+        Expands a tile of R rows by CB bytes of codes, loading each row's scales once for the tile rather than once
+        per byte, with the same values as _nf4_to_fp8_rows.
+        """
+        rows = tl.program_id(0).to(tl.int64) * R + tl.arange(0, R)
+        keep = rows < rows_total
+        groups: tl.constexpr = ROW_BYTES // GROUP_BYTES
+        columns = tl.program_id(1) * CB + tl.arange(0, CB)
+        codes = tl.load(packed + rows[:, None] * ROW_BYTES + columns[None, :], mask=keep[:, None], other=0)
+        group = tl.program_id(1) * (CB // GROUP_BYTES) + tl.arange(0, CB // GROUP_BYTES)
+        scale = tl.load(scales + rows[:, None] * groups + group[None, :], mask=keep[:, None], other=0).to(tl.float32)
+        if EIGHT_BIT:
+            offset = tl.load(offset_and_step + 2 * rows, mask=keep, other=0.0)
+            step = tl.load(offset_and_step + 2 * rows + 1, mask=keep, other=0.0)
+            scale = tl.fma(scale, step[:, None], offset[:, None])
+        scale = tl.reshape(tl.broadcast_to(scale[:, :, None], (R, CB // GROUP_BYTES, GROUP_BYTES)), (R, CB))
+        inverse = tl.load(inverse_row_scales + rows, mask=keep, other=1.0)[:, None]
+        low, high = _fp8_codes(levels, codes, scale, inverse)
+        values = tl.reshape(tl.join(low, high), (R, 2 * CB)).to(tl.float8e4nv, fp_downcast_rounding="rtne")
+        written = tl.program_id(1) * 2 * CB + tl.arange(0, 2 * CB)
+        tl.store(out + rows[:, None] * (2 * ROW_BYTES) + written[None, :], values, mask=keep[:, None])
 
 
 def expand_int8(codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
@@ -123,4 +194,50 @@ def expand_nf4(packed: torch.Tensor, scales: torch.Tensor, levels: torch.Tensor)
         packed.contiguous(), scales.contiguous(), levels.to(torch.bfloat16).contiguous(), out, rows,
         I=inputs, G=inputs // scales.shape[-1], BLOCK=block,
     )
+    return out
+
+
+def nf4_to_fp8(packed: torch.Tensor, scales: torch.Tensor, levels: torch.Tensor, inverse_row_scales: torch.Tensor,
+               offset_and_step: torch.Tensor = None) -> torch.Tensor:
+    """
+    An NF4 projection's weight expanded to float8 e4m3 codes, for torch._scaled_mm with its row scales (see the
+    module's docstring). Rows whose bytes split into whole tiles of FP8_TILE_BYTES, each holding whole groups, run in
+    tiles, and others row by row, with the same bits.
+
+    Args:
+        packed: The codes, uint8 of shape [O, I / 2], two per byte, on a GPU.
+        scales: The scale of each group of input channels, of shape [O, I / G], or with offset_and_step, their 8-bit
+            codes, uint8 of the same shape.
+        levels: NF4's 16 levels, in float32.
+        inverse_row_scales: One over each row's scale, float32 of shape [O].
+        offset_and_step: Each row's offset and step, float32 of shape [O, 2], with 8-bit scales, or None.
+
+    Returns:
+        The weight's codes, float8 e4m3 of shape [O, I].
+    """
+    if triton is None or not packed.is_cuda or packed.dtype != torch.uint8 or packed.dim() != 2:
+        raise ValueError("nf4_to_fp8 needs uint8 codes [O, I / 2] on a GPU with Triton.")
+    rows, row_bytes = packed.shape
+    if scales.dim() != 2 or scales.shape[0] != rows or row_bytes % scales.shape[1]:
+        raise ValueError(f"nf4_to_fp8: scales of shape {tuple(scales.shape)} do not fit codes of shape "
+                         f"{tuple(packed.shape)}.")
+    eight_bit = offset_and_step is not None
+    if eight_bit and (scales.dtype != torch.uint8 or offset_and_step.dtype != torch.float32):
+        raise ValueError("nf4_to_fp8: 8-bit scales need uint8 codes and a float32 offset and step.")
+    group_bytes = row_bytes // scales.shape[1]
+    out = torch.empty(rows, row_bytes * 2, dtype=torch.float8_e4m3fn, device=packed.device)
+    if not out.numel():
+        return out
+    arguments = (packed.contiguous(), scales.contiguous(),
+                 (offset_and_step if eight_bit else scales).contiguous(), levels.float().contiguous(),
+                 inverse_row_scales.float().contiguous(), out)
+    if row_bytes % FP8_TILE_BYTES == 0 and FP8_TILE_BYTES % group_bytes == 0:
+        grid = (triton.cdiv(rows, FP8_TILE_ROWS), row_bytes // FP8_TILE_BYTES)
+        _nf4_to_fp8_tiles[grid](*arguments, rows, ROW_BYTES=row_bytes, GROUP_BYTES=group_bytes, EIGHT_BIT=eight_bit,
+                                R=FP8_TILE_ROWS, CB=FP8_TILE_BYTES, num_warps=4)
+    else:
+        n_bytes = packed.numel()
+        _nf4_to_fp8_rows[(triton.cdiv(n_bytes, FP8_BYTES_PER_PROGRAM),)](
+            *arguments, n_bytes, ROW_BYTES=row_bytes, GROUP_BYTES=group_bytes, EIGHT_BIT=eight_bit,
+            BLOCK=FP8_BYTES_PER_PROGRAM)
     return out
