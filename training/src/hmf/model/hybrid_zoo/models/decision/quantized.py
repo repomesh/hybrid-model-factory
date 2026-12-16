@@ -19,13 +19,19 @@ Each is turned on by a setting of the backbone's config (text_config), and every
                                 Triton kernel (see quantized_kernels.py) with the same bits as in PyTorch, so the
                                 linear_q35_deq8 setting, which asks for that kernel, is ignored
     embed_int8: true            the token embedding in int8, with one scale per row
+    linear_fp8_sel: [...]       the decoder layers' attention and MLP projections that the list names, as
+                                "i" (every projection of layer i) or "i.name" (one of them), in FP8 with one scale
+                                per output row, multiplied in FP8 with their inputs (see fp8_forward)
+    linear_fp8: true            every one of those projections in FP8, multiplied the same way
+    linear_fp8_share: true      the projections that share an input (q, k, and v, or gate and up) convert it to FP8
+                                once, with the same bits
 
 Each setting replaces the parameters it covers by their stored form before the checkpoint loads, so that loading
-fills them, and changes the forward of their module to expand them first, then run the module's own computation on
-the expanded weights. The expanded weights live only during that forward. They are expanded in plain PyTorch,
-except for int8 linear layers on a GPU, and NF4 experts on a GPU with experts_nf4_expand_kernel, which expand in one
-Triton kernel. Neither reads anything back from the GPU,
-so both run inside CUDA graphs (see eval/decision/graphs.py).
+fills them, and changes the forward of their module. Most expand their weights first, then run the module's own
+computation on the expanded weights, which live only during that forward. They are expanded in plain PyTorch, except
+for int8 linear layers on a GPU, and NF4 experts on a GPU with experts_nf4_expand_kernel, which expand in one Triton
+kernel. FP8 projections instead multiply their FP8 weights with their inputs converted to FP8. None of them reads
+anything back from the GPU, so all of them run inside CUDA graphs (see eval/decision/graphs.py).
 
 The stored forms, by parameter (E experts, O output and I input channels):
 
@@ -34,6 +40,8 @@ The stored forms, by parameter (E experts, O output and I input channels):
     experts_int4_s8   <name>_s uint8 [E, O, I / G], the scales' codes; <name>_s2 [E, O, 2], each row's offset and
                       step, so that a scale is offset + code * step
     linear_q35        weight int8 [O, I]; weight_s [O], each row's scale
+    linear_fp8        weight uint8 [O, I], the bits of float8 e4m3 codes, kept as uint8 so that loading never casts
+                      them; weight_s [O], each row's scale (linear_fp8_sel too)
     embed_int8        weight int8 [V, H]; weight_s [V], each row's scale
 
 where <name> is gate_up_proj or down_proj, the stacked experts' two weights (as Qwen3.5's, Qwen3.6's and Qwen4's
@@ -458,6 +466,141 @@ def nf4_expand_kernel(backbone: nn.Module, enabled: bool, dequant_kernel: Option
     return len(modules)
 
 
+DENSE_PROJECTIONS = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
+FP8_MAX = 448.0  # the largest float8 e4m3 value
+
+
+def dense_projections(backbone: nn.Module):
+    """Yields each decoder layer's attention and MLP projections, as (layer index, name, linear layer), in order."""
+    for index, layer in enumerate(getattr(backbone, "layers", [])):
+        for parent in (getattr(layer, "self_attn", None), getattr(layer, "mlp", None)):
+            for name in DENSE_PROJECTIONS:
+                linear = getattr(parent, name, None) if parent is not None else None
+                if isinstance(linear, nn.Linear):
+                    yield index, name, linear
+
+
+def fp8_quantize_rows(x: torch.Tensor):
+    """
+    The float8 e4m3 codes of x, one scale per row (per token), and the scales, which are float32 of shape [M, 1],
+    each the row's largest magnitude divided by FP8_MAX, at least 1e-12.
+    """
+    scales = (x.abs().amax(-1, keepdim=True).float() / FP8_MAX).clamp_min(1e-12)
+    return (x.float() / scales).to(torch.float8_e4m3fn), scales
+
+
+def _compiled_fp8_quantize_rows() -> Callable:
+    """fp8_quantize_rows compiled, once per process, for any shape."""
+    return torch.compile(fp8_quantize_rows, dynamic=True)
+
+
+class SharedFP8Input:
+    """
+    The last input that a model's FP8 projections converted to FP8, with its codes and scales, so that the
+    projections that share an input (q, k, and v, or gate and up) convert it once (linear_fp8_share). An input is
+    recognized as the same tensor at the same version, so a changed one is converted again. One slot serves the
+    whole model, since the projections that share an input run one after another.
+    """
+
+    def __init__(self):
+        self.last = None
+
+    def get(self, x: torch.Tensor):
+        last = self.last
+        return last[2] if last is not None and last[0] is x and last[1] == x._version else None
+
+    def put(self, x: torch.Tensor, value) -> None:
+        self.last = (x, x._version, value)
+
+
+def fp8_input(linear: nn.Module, x: torch.Tensor):
+    """The float8 codes and scales of a projection's input x, as rows, converted once if the input is shared."""
+    shared = getattr(linear, "fp8_shared_input", None)
+    value = shared.get(x) if shared is not None else None
+    if value is None:
+        value = _compiled_fp8_quantize_rows()(x.reshape(-1, x.shape[-1]))
+        if shared is not None:
+            shared.put(x, value)
+    return value
+
+
+def fp8_forward(linear: nn.Linear, x: torch.Tensor) -> torch.Tensor:
+    """
+    The forward of a projection stored in FP8 (linear_fp8, linear_fp8_sel), whose input is converted to FP8 per
+    token and multiplied with its FP8 weight by torch._scaled_mm, with both rows' scales, into x's dtype.
+    """
+    shape = x.shape
+    codes, scales = fp8_input(linear, x)
+    weight = linear.weight.view(torch.float8_e4m3fn).t()
+    y = torch._scaled_mm(codes, weight, scale_a=scales, scale_b=linear.weight_s.float().view(1, -1), out_dtype=x.dtype)
+    if linear.bias is not None:
+        y = y + linear.bias
+    return y.reshape(*shape[:-1], y.shape[-1])
+
+
+def _store_in_fp8(linear: nn.Linear) -> None:
+    """Replaces a projection's weight by its FP8 form, which loading fills, and makes it run fp8_forward."""
+    weight = linear._parameters["weight"]
+    linear._parameters["weight"] = _stored(weight.shape, torch.uint8, weight)
+    linear._parameters["weight_s"] = _stored(weight.shape[:1], weight.dtype, weight)
+    linear.forward = functools.partial(fp8_forward, linear)
+
+
+def fp8_selected_linears(backbone: nn.Module, selection) -> int:
+    """
+    Stores in FP8 the projections of backbone's decoder layers that selection names (linear_fp8_sel, see the module's
+    docstring), and returns their number. It runs before any other setting of the decoder layers' projections, which
+    then leave these projections as they are.
+    """
+    if not selection:
+        return 0
+    layers, single = set(), set()
+    for entry in selection:
+        index, _, name = str(entry).partition(".")
+        if not index.isdigit() or (name and name not in DENSE_PROJECTIONS):
+            raise ValueError(f"linear_fp8_sel: {entry!r} is not a layer index, or a layer index and a projection.")
+        if name:
+            single.add((int(index), name))
+        else:
+            layers.add(int(index))
+    count = 0
+    for index, name, linear in dense_projections(backbone):
+        if (index in layers or (index, name) in single) and "weight_s" not in linear._parameters:
+            _store_in_fp8(linear)
+            count += 1
+    return count
+
+
+def fp8_linears(backbone: nn.Module, enabled: bool) -> int:
+    """
+    Stores in FP8 every projection of backbone's decoder layers that no other setting has stored (linear_fp8), and
+    returns their number.
+    """
+    if not enabled:
+        return 0
+    count = 0
+    for _, _, linear in dense_projections(backbone):
+        if "weight_s" not in linear._parameters:
+            _store_in_fp8(linear)
+            count += 1
+    return count
+
+
+def fp8_shared_inputs(backbone: nn.Module, enabled: bool) -> int:
+    """
+    Makes the projections of backbone's decoder layers convert a shared input to FP8 once (linear_fp8_share), with
+    one SharedFP8Input for the model, and returns the number of projections given it.
+    """
+    if not enabled:
+        return 0
+    shared = SharedFP8Input()
+    count = 0
+    for _, _, linear in dense_projections(backbone):
+        linear.fp8_shared_input = shared
+        count += 1
+    return count
+
+
 def install_quantized_weights(backbone: nn.Module, text_config) -> Dict[str, int]:
     """
     Stores backbone's weights in the forms its config's settings name (see the module's docstring), and returns the
@@ -477,5 +620,8 @@ def install_quantized_weights(backbone: nn.Module, text_config) -> Dict[str, int
             getattr(text_config, "dequant_kernel", None),
         ),
         "linear_q35": int8_linears(backbone, getattr(text_config, "linear_q35", None)),
+        "linear_fp8_sel": fp8_selected_linears(backbone, getattr(text_config, "linear_fp8_sel", None)),
+        "linear_fp8": fp8_linears(backbone, getattr(text_config, "linear_fp8", False)),
+        "linear_fp8_share": fp8_shared_inputs(backbone, getattr(text_config, "linear_fp8_share", False)),
         "embed_int8": int8_embedding(backbone, getattr(text_config, "embed_int8", False)),
     }

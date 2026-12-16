@@ -7,6 +7,7 @@ there is one, else on the CPU; the graph runner's need a GPU and the flash_attn 
 
 import pytest
 import torch
+import torch.nn as nn
 import transformers
 
 import hmf.model.hybrid_zoo.models.model_register  # noqa: F401  # Registers decision models
@@ -44,6 +45,12 @@ QWEN35_TEXT = dict(
     num_experts=4, num_experts_per_tok=2, moe_intermediate_size=16, shared_expert_intermediate_size=16,
     layer_types=["linear_attention", "full_attention"], eos_token_id=PAD, max_position_embeddings=512,
 )
+GEMMA4_TEXT = dict(
+    vocab_size=VOCAB_SIZE, hidden_size=64, intermediate_size=128, num_hidden_layers=5, num_attention_heads=4,
+    num_key_value_heads=1, head_dim=16, global_head_dim=32, layer_types=["sliding_attention"] * 4 + ["full_attention"],
+    sliding_window=16, num_kv_shared_layers=0, hidden_size_per_layer_input=8, vocab_size_per_layer_input=VOCAB_SIZE,
+    max_position_embeddings=512, pad_token_id=0, bos_token_id=2, eos_token_id=PAD,
+)
 # Qwen4's int8 layers in these tests: attention, the linear-attention layers, the shared expert, and the
 # hyper-connections' projections
 INT8_LAYERS = (r"layers\.\d+\.(self_attn\.(q|k|v|o)_proj"
@@ -58,6 +65,10 @@ SETTINGS = {
 
 
 def _text_config(family: str, **settings):
+    if family == "gemma4":
+        if not hasattr(transformers, "Gemma4TextConfig"):
+            pytest.skip(f"transformers {transformers.__version__} has no Gemma 4")
+        return transformers.Gemma4TextConfig(**GEMMA4_TEXT, **settings)
     if family == "qwen4":
         if not hasattr(transformers, "Qwen4MoeForConditionalGeneration"):
             pytest.skip(f"transformers {transformers.__version__} has no Qwen4")
@@ -72,7 +83,7 @@ def _text_config(family: str, **settings):
 def _model(family="qwen4", settings=None, ngram="gpu") -> DecisionModel:
     """The tiny decision model in bfloat16, the same random weights for every call, with these settings."""
     config = DecisionConfig(text_config=_text_config(family, **(settings or {})), decision_head_dim=16,
-                            decision_attention="bidirectional",
+                            decision_attention="causal" if family == "gemma4" else "bidirectional",
                             decision_ngram_device="cpu" if ngram == "cpu" and family == "qwen4" else None)
     torch.manual_seed(SEED)
     return DecisionModel(config).eval().to(DEVICE, torch.bfloat16)
@@ -212,7 +223,7 @@ def test_settings_change_exactly_the_modules_they_name():
     # the shared expert (3), and the two hyper-connections' projections (6)
     assert counts == {"experts_int4": 4, "experts_int4_s8": 4, "experts_nf4_fused": 0, "experts_nf4_w4a16": 0,
                       "experts_nf4_expand_kernel": 0, "linear_q35": 1 * 4 + 3 * 5 + 4 * (3 + 6),
-                      "embed_int8": 1}
+                      "embed_int8": 1, "linear_fp8_sel": 0, "linear_fp8": 0, "linear_fp8_share": 0}
     for name, module in quantized.model.named_modules():
         if name.endswith(("mlp.gate", "shared_expert_gate")):
             assert module.weight.dtype == torch.bfloat16, name
@@ -232,7 +243,8 @@ def test_model_without_settings_is_unchanged():
     model = _model("qwen4")
     assert install_quantized_weights(model.model, model.config.text_config) == {
         "experts_int4": 0, "experts_int4_s8": 0, "experts_nf4_fused": 0, "experts_nf4_w4a16": 0,
-        "experts_nf4_expand_kernel": 0, "linear_q35": 0, "embed_int8": 0}
+        "experts_nf4_expand_kernel": 0, "linear_q35": 0, "embed_int8": 0, "linear_fp8_sel": 0, "linear_fp8": 0,
+        "linear_fp8_share": 0}
     assert all(parameter.is_floating_point() for parameter in model.parameters())
 
 
@@ -359,3 +371,89 @@ def test_graph_runner_records_a_quantized_qwen4(ngram, compiled):
     finally:
         torch.cuda.set_sync_debug_mode("default")
     assert runner(*prompts) == answers
+
+
+# Dense projections in FP8, on a tiny Gemma 4
+
+
+needs_fp8 = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9),
+    reason="FP8 products need a GPU of compute capability 8.9 or higher",
+)
+
+
+def _encode_fp8(weight: torch.Tensor):
+    """Rows in float8 e4m3, as uint8 bits, with each row's scale, and the weight they decode to."""
+    scales = (weight.float().abs().amax(1) / 448.0).clamp_min(1e-12).to(weight.dtype)
+    codes = (weight.float() / scales.float()[:, None]).to(torch.float8_e4m3fn)
+    return codes.view(torch.uint8), scales, (codes.float() * scales.float()[:, None]).to(weight.dtype)
+
+
+@torch.no_grad()
+def _fp8_pair(settings):
+    """The tiny Gemma 4 with FP8 projections, filled with the encoded weights, and the same model with them decoded."""
+    quantized, decoded = _model("gemma4", settings), _model("gemma4")
+    reference = dict(decoded.named_modules())
+    for name, module in quantized.named_modules():
+        if isinstance(module, nn.Linear) and module.weight.dtype == torch.uint8:
+            codes, scales, weight = _encode_fp8(reference[name].weight)
+            module.weight.copy_(codes)
+            module.weight_s.copy_(scales)
+            reference[name].weight.copy_(weight)
+    return quantized, decoded
+
+
+def _fp8_projections(model) -> list:
+    return [name for name, module in model.model.named_modules()
+            if isinstance(module, nn.Linear) and module.weight.dtype == torch.uint8]
+
+
+def test_fp8_settings_change_exactly_the_projections_they_name():
+    # Layer 1 whole, and layer 3's down_proj, then every other projection with linear_fp8
+    selected = _model("gemma4", {"linear_fp8_sel": ["1", "3.down_proj"]})
+    names = _fp8_projections(selected)
+    assert len(names) == 7 + 1 and all(".1." in n or n.endswith("3.mlp.down_proj") for n in names)
+    every = _model("gemma4", {"linear_fp8": True})
+    assert len(_fp8_projections(every)) == 5 * 7
+    counts = install_quantized_weights(_model("gemma4").model, every.config.text_config)
+    assert counts["linear_fp8"] == 35 and counts["linear_fp8_sel"] == counts["linear_fp8_share"] == 0
+    shared = _model("gemma4", {"linear_fp8": True, "linear_fp8_share": True})
+    inputs = {id(getattr(m, "fp8_shared_input", None)) for m in shared.modules() if isinstance(m, nn.Linear)
+              and m.weight.dtype == torch.uint8}
+    assert len(inputs) == 1 and None not in inputs  # one slot for the whole model
+
+
+@pytest.mark.parametrize("entry", ["x", "1.lm_head", "1.down"])
+def test_fp8_selection_refuses_what_it_does_not_name(entry):
+    with pytest.raises(ValueError, match="linear_fp8_sel"):
+        _model("gemma4", {"linear_fp8_sel": [entry]})
+
+
+@needs_fp8
+def test_fp8_model_answers_close_to_its_decoded_weights():
+    quantized, decoded = _fp8_pair({"linear_fp8": True})
+    batch = _batch([40, 23, 9], [3, 5, 2])
+    # Rows with fewer options than the batch's widest have -inf for the missing ones, in both models alike
+    torch.testing.assert_close(_log_probs(quantized, batch), _log_probs(decoded, batch), rtol=0, atol=0.2)  # the inputs' rounding to FP8
+
+
+@needs_fp8
+def test_shared_fp8_inputs_are_converted_once_with_the_same_bits(monkeypatch):
+    import hmf.model.hybrid_zoo.models.decision.quantized as quantized_module
+
+    plain, _ = _fp8_pair({"linear_fp8": True})
+    shared = _model("gemma4", {"linear_fp8": True, "linear_fp8_share": True})
+    shared.load_state_dict(plain.state_dict())  # strict: sharing adds no state_dict entry
+    batch = _batch([40, 23], [3, 2])
+    expected = _log_probs(plain, batch)
+    calls = []
+    compiled = quantized_module._compiled_fp8_quantize_rows
+
+    def counted():
+        convert = compiled()
+        return lambda x: (calls.append(1), convert(x))[1]
+
+    monkeypatch.setattr(quantized_module, "_compiled_fp8_quantize_rows", counted)
+    torch.testing.assert_close(_log_probs(shared, batch), expected, rtol=0, atol=0)
+    # Per layer, q, k, and v share one conversion, o another, gate and up one more, and down its own
+    assert len(calls) == 5 * 4
