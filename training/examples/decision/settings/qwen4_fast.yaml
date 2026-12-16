@@ -1,0 +1,21 @@
+# Settings that make a Qwen4 decision model faster, set in its config when it loads, without changing the saved
+# checkpoint. Every setting is off unless set here, and each gives the model's answers with the same bits unless its
+# comment says otherwise. Each needs a GPU and Triton, and runs PyTorch's operations wherever it cannot run.
+#
+#   hmf decision-serve path/to/decision-model --model_settings examples/decision/settings/qwen4_fast.yaml
+#   hmf decision-eval evaluate path/to/decision-model --data rows.jsonl \
+#       --model_settings examples/decision/settings/qwen4_fast.yaml
+#
+# A suite takes the file as `model_settings: examples/decision/settings/qwen4_fast.yaml`. The settings apply to a
+# model with bidirectional indexed attention (decision_attention: bidirectional), and most of them to prompts longer
+# than the indexers' budget of 2,048 tokens.
+
+### The selection of the tokens each query attends to, for prompts longer than the budget ###
+indexer_scores_by_prompt:      # each prompt of a batch scored alone, so the indexer never copies its keys per query
+  one_gemm: true               # the indexer's product as one GEMM, for the shapes where cuBLAS gives the same bits
+  fused_sum: true              # its relu, sum over the heads, and scale in one pass
+  fused_gemm: true             # the product and that sum in one pass, for the shapes where it gives the same bits
+  fused_positions: true        # the steps after the top-k, from the best groups to key positions, in one pass
+  filtered_topk: true          # the top-k over filtered candidates, from 32,768 tokens on
+  # query_chunk: 16384         # the queries scored in blocks, which saves memory past 64k tokens. It may change the
+                               # last bits of the scores, so it is left off.

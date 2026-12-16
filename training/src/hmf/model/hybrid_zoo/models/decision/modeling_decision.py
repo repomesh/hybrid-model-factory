@@ -70,7 +70,12 @@ from hmf.model.model_utils.allgather_sp_helper import ZigZagGatherScatter, get_z
 
 from .configuration_decision import DecisionConfig
 from .cpu_tables import freeze_ngram_tables, ignore_ngram_tables_in_ddp, keep_ngram_tables_on_cpu
-from .indexed_attention import install_bidirectional_indexing, install_short_prompt_attention, short_prompt_budget
+from .indexed_attention import (
+    install_bidirectional_indexing,
+    install_indexer_scores_by_prompt,
+    install_short_prompt_attention,
+    short_prompt_budget,
+)
 from .quantized import install_quantized_weights
 
 
@@ -644,6 +649,11 @@ class DecisionModel(PreTrainedModel):
                 install_bidirectional_indexing(self.model, config.decision_indexed_attention)
                 # Batches within the indexers' budget attend to the whole prompt, so they skip the indexers
                 install_short_prompt_attention(self.model)
+                # Longer batches score each prompt alone, with the opt-in faster steps of the selection
+                install_indexer_scores_by_prompt(
+                    self.model, getattr(config.text_config, "indexer_scores_by_prompt", None),
+                    config.decision_indexed_attention,
+                )
         # N-gram embedding tables (Qwen4's) kept in CPU memory (see cpu_tables.py)
         if getattr(config, "decision_ngram_device", None) == "cpu":
             from transformers.integrations.deepspeed import is_deepspeed_zero3_enabled

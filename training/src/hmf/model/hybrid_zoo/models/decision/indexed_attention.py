@@ -34,18 +34,27 @@ attention 2, which reads the boundaries, so that the pass makes the CPU wait for
 graph. The backbone itself keeps the attention it was loaded with, since Qwen4 declares flash attention unsupported
 for its indexed attention, and only the layer's call sees a copy of its config that asks for flash attention 2. A
 batch with boundaries that is longer than the budget is refused, since the indexer's selection needs a mask.
+
+Beyond the budget, the opt-in indexer_scores_by_prompt setting (install_indexer_scores_by_prompt) makes the selection
+faster, with the same bits unless it scores the queries in blocks. It scores each prompt of a batch alone, which keeps
+the indexer's product from copying its keys once per query, and can run the product as one GEMM, the relu-sum over the
+heads in one pass, both of them in one pass, the top-k over filtered candidates, and the steps after the top-k in one
+pass. The Triton kernels of these steps are in indexed_attention_kernels.py.
 """
 
 import contextlib
 import copy
 import functools
 import inspect
+import math
 import sys
 from typing import Callable, Optional
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+from . import indexed_attention_kernels as kernels
 
 
 INDEXED_ATTENTION = ("sparse", "dense")
@@ -63,6 +72,8 @@ def bidirectional_compression_indices(
     group_size: int,
     include_tail: bool = True,
     dense: bool = False,
+    fused_positions: bool = False,
+    filtered_topk: bool = False,
 ) -> torch.Tensor:
     """
     Returns the positions each query attends to, with every query choosing among all the complete groups of its
@@ -77,6 +88,10 @@ def bidirectional_compression_indices(
         group_size: The number of tokens of a group.
         include_tail: Whether the tokens of the prompt's unfinished last group are added beyond the budget.
         dense: Whether every token of the prompt is selected, whatever the scores.
+        fused_positions: Whether the steps after the top-k run in one Triton pass where it can (see
+            indexed_attention_kernels.selection_positions), with the same result.
+        filtered_topk: Whether the top-k runs over filtered candidates where it can (see
+            indexed_attention_kernels.filtered_topk), with the same result.
 
     Returns:
         The selected positions.
@@ -92,10 +107,15 @@ def bidirectional_compression_indices(
         indices = ranks.expand(*scores.shape[:2], -1).masked_fill(ranks >= total, -1)
     else:
         complete_groups = total // group_size
-        candidates = torch.arange(scores.shape[-1], device=scores.device)
-        scores = scores.masked_fill(candidates >= complete_groups, float("-inf"))
         k = min(budget // group_size, scores.shape[-1])
-        top_scores, groups = scores.topk(k, dim=-1)
+        if filtered_topk:
+            top_scores, groups = kernels.filtered_topk(scores, complete_groups, k)
+        else:
+            candidates = torch.arange(scores.shape[-1], device=scores.device)
+            scores = scores.masked_fill(candidates >= complete_groups, float("-inf"))
+            top_scores, groups = scores.topk(k, dim=-1)
+        if fused_positions and kernels.selection_positions_takes(groups, top_scores, attention_mask):
+            return kernels.selection_positions(groups, top_scores, attention_mask, group_size, budget, include_tail)
         groups = groups.masked_fill(top_scores == float("-inf"), -1)
 
         offsets = torch.arange(group_size, device=scores.device)
@@ -300,4 +320,201 @@ def install_bidirectional_indexing(backbone: nn.Module, mode: str) -> int:
                 raise ValueError(f"{module_name} has no select_compression_indices to make bidirectional.")
             module.forward = _swapped(module_name, "select_compression_indices", selection, module.forward)
             count += 1
+    return count
+
+
+INDEXER_SCORES_SETTINGS = ("query_chunk", "one_gemm", "fused_sum", "fused_gemm", "fused_positions", "filtered_topk")
+# For each shape, and float32 matmul setting, whether one GEMM gives the backbone's product with the same bits
+_ONE_GEMM_SAME = {}
+# For each shape, and float32 matmul setting, whether fused_scores gives the products' relu-sum with the same bits
+_FUSED_SCORES_SAME = {}
+
+
+def _shape_key(block: torch.Tensor, keys: torch.Tensor) -> tuple:
+    """What decides cuBLAS's choice of kernel for a product, namely its shapes, its device, and the TF32 settings."""
+    return (tuple(block.shape), tuple(keys.shape), block.device, torch.get_float32_matmul_precision(),
+            torch.backends.cuda.matmul.allow_tf32)
+
+
+def _relu_sum(products: torch.Tensor, head_dim: int) -> torch.Tensor:
+    """The indexer's relu, sum over its heads, and scale, in one Triton pass where it can, with the same bits."""
+    if kernels.relu_sum_takes(products):
+        return kernels.relu_sum(products, head_dim)
+    return products.relu().sum(dim=-2) / math.sqrt(head_dim)
+
+
+def _one_gemm(block: torch.Tensor, keys: torch.Tensor) -> torch.Tensor:
+    """torch.matmul(block, keys) as one GEMM, [1, Q * H, D] x [1, D, G], viewed as [1, Q, H, G]."""
+    return torch.matmul(block.reshape(1, -1, block.shape[-1]), keys[:, 0]).view(*block.shape[:3], -1)
+
+
+def _product(block: torch.Tensor, keys: torch.Tensor) -> torch.Tensor:
+    """
+    The backbone's product torch.matmul(block [1, Q, H, D], keys [1, 1, D, G]), as one GEMM [Q * H, D] x [D, G] for
+    the shapes where that gives the same bits. cuBLAS chooses its kernel by shape. Where it runs both products on the
+    same tensor-core kernel, their bits are equal, but for some lengths (2,052 or 6,150 tokens, for example), it runs
+    the backbone's product on another kernel. So the first call of each shape computes both, returns the backbone's,
+    and records whether they matched, and later calls of that shape use one GEMM only if they did. A shape not yet
+    checked runs the backbone's product while a CUDA graph records.
+    """
+    key = _shape_key(block, keys)
+    same = _ONE_GEMM_SAME.get(key)
+    if same is None:
+        reference = torch.matmul(block, keys)
+        if not torch.cuda.is_current_stream_capturing():
+            _ONE_GEMM_SAME[key] = torch.equal(_one_gemm(block, keys), reference)
+        return reference
+    return _one_gemm(block, keys) if same else torch.matmul(block, keys)
+
+
+def _fused_scores(block: torch.Tensor, keys: torch.Tensor, head_dim: int) -> torch.Tensor:
+    """
+    _relu_sum(_product(block, keys)) from kernels.fused_scores, which writes only the scores, for the shapes where
+    the two give the same bits. Each shape is checked on its first call, as _product checks its shapes.
+    """
+    queries, groups = block[0], keys[0, 0].transpose(0, 1)
+    if not kernels.fused_scores_takes(queries, groups):
+        return _relu_sum(_product(block, keys), head_dim)
+    key = _shape_key(block, keys)
+    same = _FUSED_SCORES_SAME.get(key)
+    if same is None:
+        reference = _relu_sum(_product(block, keys), head_dim)
+        if not torch.cuda.is_current_stream_capturing():
+            fused = kernels.fused_scores(queries, groups, head_dim).view_as(reference)
+            _FUSED_SCORES_SAME[key] = torch.equal(fused, reference)
+        return reference
+    if same:
+        return kernels.fused_scores(queries, groups, head_dim).view(1, queries.shape[0], -1)
+    return _relu_sum(_product(block, keys), head_dim)
+
+
+def scores_by_prompt(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    head_dim: int,
+    query_chunk: Optional[int] = None,
+    one_gemm: bool = False,
+    fused_sum: bool = False,
+    fused_gemm: bool = False,
+) -> torch.Tensor:
+    """
+    Returns the indexer's scores, relu(q . k) summed over its heads and divided by sqrt(head_dim), computed for each
+    prompt of the batch alone (see install_indexer_scores_by_prompt).
+
+    Args:
+        q: The indexer's queries, of shape [batch, queries, heads, head_dim].
+        k: The groups' keys, of shape [batch, groups, head_dim].
+        head_dim: The indexer's head size.
+        query_chunk: The most queries scored at once, or None for all of a prompt's, which is the only choice with
+            the backbone's bits, since cuBLAS chooses its kernel by the number of queries in a call.
+        one_gemm: Whether a prompt's product runs as one GEMM, for the shapes where that gives the same bits (see
+            _product).
+        fused_sum: Whether the relu, the sum over the heads, and the scale run in one pass (see _relu_sum).
+        fused_gemm: Whether, with one_gemm and fused_sum, the product and its relu-sum run in one pass, for the
+            shapes where that gives the same bits (see _fused_scores).
+
+    Returns:
+        The scores, float32 of shape [batch, queries, groups].
+    """
+    rows = []
+    for b in range(q.shape[0]):
+        keys = k[b:b + 1].transpose(-1, -2).float().unsqueeze(1)
+        parts, step = [], query_chunk or q.shape[1]
+        for start in range(0, q.shape[1], step):
+            block = q[b:b + 1, start:start + step].float()
+            if fused_gemm and one_gemm and fused_sum:
+                parts.append(_fused_scores(block, keys, head_dim))
+                continue
+            products = _product(block, keys) if one_gemm else torch.matmul(block, keys)
+            if fused_sum:
+                parts.append(_relu_sum(products, head_dim))
+            else:
+                parts.append(products.relu_().sum(dim=-2) / math.sqrt(head_dim))
+        rows.append(parts[0] if len(parts) == 1 else torch.cat(parts, dim=1))
+    return rows[0] if len(rows) == 1 else torch.cat(rows, dim=0)
+
+
+def _indexer_forward_by_prompt(indexer: nn.Module, previous: Callable, select: Callable, scores: Callable) -> Callable:
+    """
+    An indexer's forward as the backbone's (transformers 5.26's Qwen4 indexer), with scores for its scores and select
+    for its selection. A call with a cache, which decodes, runs the previous forward.
+    """
+    module = sys.modules[type(indexer).__module__]
+
+    @functools.wraps(previous)
+    def forward(hidden_states, position_embeddings, attention_mask, cache=None, **kwargs):
+        if cache is not None or kwargs.get("past_key_values") is not None:
+            return previous(hidden_states, position_embeddings, attention_mask, cache=cache, **kwargs)
+        batch_size, seq_length, _ = hidden_states.shape
+        hidden_shape = (batch_size, seq_length, -1, indexer.index_head_dim)
+        group_size = indexer.compress_ratio
+        cos, sin = position_embeddings
+        qk = indexer.index_qk_proj(hidden_states)
+        q, k = torch.split(
+            qk, [indexer.index_n_heads * indexer.index_head_dim, indexer.index_kv_heads * indexer.index_head_dim],
+            dim=-1,
+        )
+        q = indexer.q_layernorm(q.reshape(*hidden_shape))
+        q = module.apply_rotary_pos_emb(q, cos=cos, sin=sin, unsqueeze_dim=2)
+        k = k.reshape(*hidden_shape).squeeze(2)
+        rope_dim = cos.shape[-1]
+        states = torch.cat((k, cos.expand(batch_size, -1, -1), sin.expand(batch_size, -1, -1)), dim=-1)
+        groups, _ = module.prepare_compression_groups(states, attention_mask, group_size=group_size, tail=None)
+        keys, cos_groups, sin_groups = groups.split([indexer.index_head_dim, rope_dim, rope_dim], dim=-1)
+        k = indexer.k_layernorm(keys.float().mean(dim=2).to(k.dtype))
+        k = module.apply_rotary_pos_emb(
+            k.unsqueeze(2), cos=cos_groups[:, :, 0], sin=sin_groups[:, :, 0], unsqueeze_dim=2
+        ).squeeze(2)
+        return select(scores(q, k, indexer.index_head_dim), attention_mask, indexer.token_budget, group_size=group_size)
+
+    return forward
+
+
+def install_indexer_scores_by_prompt(backbone: nn.Module, spec, mode: str) -> int:
+    """
+    Makes backbone's bidirectional indexers compute their scores for each prompt of a batch alone
+    (scores_by_prompt), with the opt-in steps of the indexer_scores_by_prompt setting, and returns the number of
+    indexers changed.
+
+    Qwen4's indexer scores every group of 4 tokens for every query with one product of float32 queries
+    [batch, queries, 4, 128] and keys [batch, 1, 128, groups]. For a batch of one prompt, PyTorch runs it as one
+    small product per query against the same keys, but for a batch of several, it first copies the keys once per
+    query, which takes 256 GiB for two prompts of 32,768 tokens. Scored one prompt at a time, the keys are never
+    copied. A batch of one prompt gets the backbone's bits, and each prompt of a larger batch gets the scores it gets
+    alone, which can differ from the backbone's batched product in the last bits, since cuBLAS chooses its kernel by
+    shape.
+
+    Args:
+        backbone: The decision model's backbone, after install_bidirectional_indexing.
+        spec: True for each prompt's queries at once, or a dict of the settings in INDEXER_SCORES_SETTINGS, namely
+            query_chunk, one_gemm, fused_sum, and fused_gemm (see scores_by_prompt), and fused_positions and
+            filtered_topk (see bidirectional_compression_indices), or None or False for no change. Every setting
+            but query_chunk gives the same bits.
+        mode: The model's decision_indexed_attention, "sparse" or "dense", which the selection follows.
+    """
+    if not spec:
+        return 0
+    settings = dict(spec) if isinstance(spec, dict) else {}
+    unknown = set(settings) - set(INDEXER_SCORES_SETTINGS)
+    if unknown:
+        raise ValueError(f"indexer_scores_by_prompt: unknown settings {sorted(unknown)}.")
+    query_chunk = settings.get("query_chunk")
+    if query_chunk is not None and int(query_chunk) < 1:
+        raise ValueError(f"indexer_scores_by_prompt: query_chunk must be positive, got {query_chunk}.")
+    select = functools.partial(
+        bidirectional_compression_indices, dense=mode == "dense",
+        fused_positions=bool(settings.get("fused_positions", False)),
+        filtered_topk=bool(settings.get("filtered_topk", False)),
+    )
+    scores = functools.partial(
+        scores_by_prompt, query_chunk=query_chunk, one_gemm=bool(settings.get("one_gemm", False)),
+        fused_sum=bool(settings.get("fused_sum", False)), fused_gemm=bool(settings.get("fused_gemm", False)),
+    )
+    count = 0
+    for module in backbone.modules():
+        if is_indexer(module):
+            module.forward = _indexer_forward_by_prompt(module, module.forward, select, scores)
+            count += 1
+    if not count:
+        raise ValueError("indexer_scores_by_prompt needs Qwen4's indexers, and the backbone has none.")
     return count

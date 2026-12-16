@@ -661,3 +661,35 @@ def test_ngram_tables_in_cpu_memory_need_a_backbone_with_ngram_tables():
                                     num_attention_heads=2, num_key_value_heads=1, head_dim=16).to_dict()
     with pytest.raises(ValueError, match="needs n-gram embedding tables"):
         AutoModel.from_config(DecisionConfig(text_config=text, decision_ngram_device="cpu"))
+
+
+def _answers_with_indexer_scores_by_prompt(converted, spec):
+    """The bidirectional sparse model's log-probabilities in float32, with or without indexer_scores_by_prompt."""
+    config = DecisionConfig.from_pretrained(converted["output_dir"])
+    config.decision_attention = "bidirectional"
+    config.decision_indexed_attention = "sparse"
+    if spec:
+        config.text_config.indexer_scores_by_prompt = spec
+    model = AutoModel.from_pretrained(converted["output_dir"], config=config, dtype=torch.float32).to(DEVICE).eval()
+    with torch.no_grad():
+        return model(**_inputs(_encoded(converted))).log_probs
+
+
+@pytest.mark.parametrize("spec", [
+    True,
+    {"query_chunk": 3},
+    {"one_gemm": True},
+    {"one_gemm": True, "fused_sum": True},
+    {"one_gemm": True, "fused_sum": True, "fused_positions": True},
+    {"one_gemm": True, "fused_sum": True, "fused_positions": True, "filtered_topk": True},
+    {"one_gemm": True, "fused_sum": True, "fused_gemm": True},
+])
+def test_indexer_scores_by_prompt_answers_bit_identically(converted, spec):
+    # The test prompt is longer than twice the budget, and query_chunk 3 splits it into many blocks
+    assert torch.equal(_answers_with_indexer_scores_by_prompt(converted, None),
+                       _answers_with_indexer_scores_by_prompt(converted, spec))
+
+
+def test_indexer_scores_by_prompt_refuses_unknown_settings(converted):
+    with pytest.raises(ValueError, match="unknown settings"):
+        _answers_with_indexer_scores_by_prompt(converted, {"chunk": 4})
