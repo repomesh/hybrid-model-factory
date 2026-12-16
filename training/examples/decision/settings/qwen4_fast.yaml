@@ -6,9 +6,10 @@
 #   hmf decision-eval evaluate path/to/decision-model --data rows.jsonl \
 #       --model_settings examples/decision/settings/qwen4_fast.yaml
 #
-# A suite takes the file as `model_settings: examples/decision/settings/qwen4_fast.yaml`. The settings apply to a
-# model with bidirectional indexed attention (decision_attention: bidirectional), and most of them to prompts longer
-# than the indexers' budget of 2,048 tokens.
+# A suite takes the file as `model_settings: examples/decision/settings/qwen4_fast.yaml`. A model whose experts are
+# stored in NF4 takes qwen4_nf4_fast.yaml, which adds the settings of its experts. The settings apply to a model with
+# bidirectional indexed attention (decision_attention: bidirectional), and most of them to prompts longer than the
+# indexers' budget of 2,048 tokens.
 
 ### The selection of the tokens each query attends to, for prompts longer than the budget ###
 indexer_scores_by_prompt:      # each prompt of a batch scored alone, so the indexer never copies its keys per query

@@ -5,18 +5,26 @@ Each is turned on by a setting of the backbone's config (text_config), and every
     experts_int4: G             the routed experts' stacked weights in NF4, with one scale per G input channels
     experts_int4_s8: true       those scales in 8 bits, with an offset and a step per output row (with experts_int4)
     experts_nf4_fused: {...}    the NF4 experts run by fused Triton kernels in calls of at most max_pairs token-expert
-                                pairs (see nf4_moe_kernels.py), and expanded as below in larger calls (with
+                                pairs (see quantized_moe_kernels.py), and expanded as below in larger calls (with
                                 experts_int4)
+    experts_nf4_w4a16: {...}    the NF4 experts run by a grouped product that expands their weights in registers, in
+                                calls of at most max_pairs token-expert pairs (see quantized_moe_kernels.py), which
+                                changes their answers by rounding only (with experts_int4)
+    experts_nf4_expand_kernel: true
+                                the NF4 experts expanded in one Triton kernel on a GPU (see quantized_kernels.py),
+                                with the same bits as in PyTorch (with experts_int4)
+    dequant_kernel: triton      the same, under another name
     linear_q35: {regex: int8}   weight-only int8 for the linear layers whose names match a regex, with one scale per
                                 output row (the routers are never changed). On a GPU, the weights expand in one
-                                Triton kernel (see int8_kernels.py) with the same bits as in PyTorch, so the
+                                Triton kernel (see quantized_kernels.py) with the same bits as in PyTorch, so the
                                 linear_q35_deq8 setting, which asks for that kernel, is ignored
     embed_int8: true            the token embedding in int8, with one scale per row
 
 Each setting replaces the parameters it covers by their stored form before the checkpoint loads, so that loading
 fills them, and changes the forward of their module to expand them first, then run the module's own computation on
 the expanded weights. The expanded weights live only during that forward. They are expanded in plain PyTorch,
-except for int8 linear layers on a GPU, which expand in one Triton kernel. Neither reads anything back from the GPU,
+except for int8 linear layers on a GPU, and NF4 experts on a GPU with experts_nf4_expand_kernel, which expand in one
+Triton kernel. Neither reads anything back from the GPU,
 so both run inside CUDA graphs (see eval/decision/graphs.py).
 
 The stored forms, by parameter (E experts, O output and I input channels):
@@ -117,7 +125,13 @@ def _expand_nf4_experts(module: nn.Module) -> Dict[str, torch.Tensor]:
     parameters = module._parameters
     scales = {name: _decoded_scales(module, name) for name in EXPERT_WEIGHTS}
     levels = _nf4_levels(scales[EXPERT_WEIGHTS[0]])
-    return {name: _compiled_dequantize_nf4()(parameters[name], scales[name], levels) for name in EXPERT_WEIGHTS}
+    expand = _compiled_dequantize_nf4()
+    if getattr(module, "nf4_expand_kernel", False):
+        from .quantized_kernels import expand_nf4, nf4_takes
+
+        if all(nf4_takes(parameters[name], scales[name]) for name in EXPERT_WEIGHTS):
+            expand = expand_nf4
+    return {name: expand(parameters[name], scales[name], levels) for name in EXPERT_WEIGHTS}
 
 
 def _decoded_scales(module: nn.Module, name: str) -> torch.Tensor:
@@ -193,14 +207,14 @@ def _fused_or_expanded(module: nn.Module, method: Callable, max_pairs: int, kern
     Wraps an NF4 experts module's forward so that a call the fused kernels can take runs them, and any other call
     runs the module's forward, which expands the weights.
     """
-    from . import nf4_moe_kernels
+    from . import quantized_moe_kernels
 
     @functools.wraps(method)
     def forward(hidden_states, top_k_index, top_k_weights):
         fits = top_k_index.numel() <= max_pairs and hidden_states.is_cuda and hidden_states.dtype == torch.bfloat16
         if fits and not (torch.is_grad_enabled() and hidden_states.requires_grad):
             parameters = module._parameters
-            return nf4_moe_kernels.nf4_moe_fused(
+            return quantized_moe_kernels.nf4_moe_fused(
                 hidden_states, top_k_index, top_k_weights, parameters["gate_up_proj"], parameters["gate_up_proj_s"],
                 parameters["down_proj"], parameters["down_proj_s"], parameters.get("gate_up_proj_s2"),
                 parameters.get("down_proj_s2"), **kernel,
@@ -213,8 +227,8 @@ def _fused_or_expanded(module: nn.Module, method: Callable, max_pairs: int, kern
 
 def fused_nf4_experts(backbone: nn.Module, spec) -> int:
     """
-    Makes backbone's NF4 experts run the fused kernels of nf4_moe_kernels.py in small calls (experts_nf4_fused, see
-    the module's docstring), and returns the number of experts modules changed. It needs the experts in NF4
+    Makes backbone's NF4 experts run the fused kernels of quantized_moe_kernels.py in small calls (experts_nf4_fused,
+    see the module's docstring), and returns the number of experts modules changed. It needs the experts in NF4
     (nf4_experts) first. A call runs the kernels when it has at most max_pairs token-expert pairs, runs on a GPU in
     bfloat16, and needs no gradients; any other call expands the weights.
 
@@ -226,7 +240,7 @@ def fused_nf4_experts(backbone: nn.Module, spec) -> int:
     """
     if not spec:
         return 0
-    from .nf4_moe_kernels import MAX_PAIRS, check_shapes
+    from .quantized_moe_kernels import MAX_PAIRS, check_shapes
 
     settings = dict(spec) if isinstance(spec, dict) else {}
     max_pairs = int(settings.pop("max_pairs", 4096))
@@ -261,8 +275,8 @@ def _triton_available() -> bool:
 
 def _expands_in_one_kernel(codes: torch.Tensor, scales: torch.Tensor, dtype: torch.dtype) -> bool:
     """
-    Whether int8_kernels.expand_int8 gives this layer's expanded weight with the same bits as PyTorch, which it does
-    on a GPU with Triton, for a bfloat16 weight from scales in bfloat16 or float32 (see int8_kernels.py).
+    Whether quantized_kernels.expand_int8 gives this layer's expanded weight with the same bits as PyTorch, which it
+    does on a GPU with Triton, for a bfloat16 weight from scales in bfloat16 or float32 (see quantized_kernels.py).
     """
     return (codes.is_cuda and dtype == torch.bfloat16 and scales.dtype in (torch.bfloat16, torch.float32)
             and _triton_available())
@@ -276,7 +290,7 @@ def expand_int8_weight(linear: nn.Linear, dtype: torch.dtype) -> torch.Tensor:
     """
     codes, scales = linear.weight, linear.weight_s
     if _expands_in_one_kernel(codes, scales, dtype):
-        from .int8_kernels import expand_int8
+        from .quantized_kernels import expand_int8
 
         return expand_int8(codes, scales)
     return (codes.to(scales.dtype) * scales.unsqueeze(1)).to(dtype)
@@ -351,6 +365,99 @@ def int8_embedding(backbone: nn.Module, enabled: bool) -> int:
     return 1
 
 
+W4A16_SETTINGS = {"BM": "block_m", "BN": "block_n", "BN2": "block_n_down", "BK": "block_k", "nw": "num_warps",
+                  "ns": "num_stages", "nw2": "num_warps_down", "ns2": "num_stages_down"}
+
+
+def _w4a16_or_previous(module: nn.Module, method: Callable, max_pairs: int, kernel: Dict[str, int]) -> Callable:
+    """
+    Wraps an NF4 experts module's forward so that a call of at most max_pairs token-expert pairs, on a GPU in
+    bfloat16 without gradients, runs quantized_moe_kernels.nf4_moe_w4a16, and any other call runs the previous
+    forward.
+    """
+    from . import quantized_moe_kernels
+
+    @functools.wraps(method)
+    def forward(hidden_states, top_k_index, top_k_weights):
+        fits = top_k_index.numel() <= max_pairs and hidden_states.is_cuda and hidden_states.dtype == torch.bfloat16
+        if fits and not (torch.is_grad_enabled() and hidden_states.requires_grad):
+            parameters = module._parameters
+            return quantized_moe_kernels.nf4_moe_w4a16(
+                hidden_states, top_k_index, top_k_weights, parameters["gate_up_proj"], parameters["gate_up_proj_s"],
+                parameters["down_proj"], parameters["down_proj_s"], parameters.get("gate_up_proj_s2"),
+                parameters.get("down_proj_s2"), **kernel,
+            )
+        return method(hidden_states, top_k_index, top_k_weights)
+
+    forward.w4a16_nf4_experts = True
+    return forward
+
+
+def w4a16_nf4_experts(backbone: nn.Module, spec) -> int:
+    """
+    Makes backbone's NF4 experts run quantized_moe_kernels.nf4_moe_w4a16 (experts_nf4_w4a16) for calls of at most
+    max_pairs token-expert pairs, and returns the number of experts modules changed. Larger calls run as before,
+    with the fused kernels of experts_nf4_fused or the expansion. It needs the experts in NF4 (nf4_experts) first.
+
+    Args:
+        backbone: The decision model's backbone.
+        spec: True, or a dict with max_pairs (32,768 by default) and the kernels' settings, block_m, block_n,
+            block_n_down, block_k (64 by default), num_warps, num_stages, num_warps_down, and num_stages_down, or
+            their short names in W4A16_SETTINGS, or None or empty for no change.
+    """
+    if not spec:
+        return 0
+    settings = dict(spec) if isinstance(spec, dict) else {}
+    max_pairs = int(settings.pop("max_pairs", 32768))
+    kernel = {"block_k": 64, **{W4A16_SETTINGS.get(name, name): int(value) for name, value in settings.items()}}
+    unknown = set(kernel) - set(W4A16_SETTINGS.values())
+    if unknown:
+        raise ValueError(f"experts_nf4_w4a16: unknown settings {sorted(unknown)}.")
+    count = 0
+    for module in backbone.modules():
+        parameters = module._parameters
+        if "gate_up_proj_s" not in parameters:
+            continue
+        _, intermediate2, half_hidden = parameters["gate_up_proj"].shape
+        hidden, intermediate = 2 * half_hidden, intermediate2 // 2
+        group = hidden // parameters["gate_up_proj_s"].shape[2]
+        block_k = kernel["block_k"]
+        misfit = (hidden % block_k or intermediate % block_k or block_k % group or hidden % 512
+                  or intermediate % kernel.get("block_n", 64) or hidden % kernel.get("block_n_down", 64))
+        if misfit:
+            raise ValueError(f"experts_nf4_w4a16: the tiles do not fit experts of hidden size {hidden}, "
+                             f"intermediate size {intermediate}, and group {group}.")
+        module.forward = _w4a16_or_previous(module, module.forward, max_pairs, kernel)
+        count += 1
+    if not count:
+        raise ValueError("experts_nf4_w4a16 needs NF4 experts (experts_int4), and the backbone has none.")
+    return count
+
+
+def nf4_expand_kernel(backbone: nn.Module, enabled: bool, dequant_kernel: Optional[str] = None) -> int:
+    """
+    Makes backbone's NF4 experts expand their weights with quantized_kernels.expand_nf4 (experts_nf4_expand_kernel, or
+    dequant_kernel: triton), which gives the same bits as the PyTorch expansion, and returns the number of experts
+    modules changed.
+
+    Args:
+        backbone: The decision model's backbone, after its experts are stored in NF4 (nf4_experts).
+        enabled: Whether to use the kernel (experts_nf4_expand_kernel), which needs NF4 experts.
+        dequant_kernel: "triton", the setting's other name, to use the kernel for whatever NF4 experts the backbone
+            has, or None.
+    """
+    if dequant_kernel not in (None, "triton"):
+        raise ValueError(f"dequant_kernel must be triton, got {dequant_kernel!r}.")
+    if not enabled and dequant_kernel is None:
+        return 0
+    modules = [module for module in backbone.modules() if "gate_up_proj_s" in module._parameters]
+    if enabled and not modules:
+        raise ValueError("experts_nf4_expand_kernel needs NF4 experts (experts_int4), and the backbone has none.")
+    for module in modules:
+        module.nf4_expand_kernel = True
+    return len(modules)
+
+
 def install_quantized_weights(backbone: nn.Module, text_config) -> Dict[str, int]:
     """
     Stores backbone's weights in the forms its config's settings name (see the module's docstring), and returns the
@@ -364,6 +471,11 @@ def install_quantized_weights(backbone: nn.Module, text_config) -> Dict[str, int
         "experts_int4": nf4_experts(backbone, getattr(text_config, "experts_int4", None)),
         "experts_int4_s8": nf4_expert_scales_in_8_bits(backbone, getattr(text_config, "experts_int4_s8", False)),
         "experts_nf4_fused": fused_nf4_experts(backbone, getattr(text_config, "experts_nf4_fused", None)),
+        "experts_nf4_w4a16": w4a16_nf4_experts(backbone, getattr(text_config, "experts_nf4_w4a16", None)),
+        "experts_nf4_expand_kernel": nf4_expand_kernel(
+            backbone, getattr(text_config, "experts_nf4_expand_kernel", False),
+            getattr(text_config, "dequant_kernel", None),
+        ),
         "linear_q35": int8_linears(backbone, getattr(text_config, "linear_q35", None)),
         "embed_int8": int8_embedding(backbone, getattr(text_config, "embed_int8", False)),
     }

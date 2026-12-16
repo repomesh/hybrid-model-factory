@@ -189,7 +189,7 @@ def test_int8_layers_expand_in_one_kernel_on_gpu_and_answer_bitwise_as_without_i
     if not torch.cuda.is_available():
         pytest.skip("the kernel needs a GPU")
     pytest.importorskip("triton")
-    import hmf.model.hybrid_zoo.models.decision.int8_kernels as kernels
+    import hmf.model.hybrid_zoo.models.decision.quantized_kernels as kernels
     import hmf.model.hybrid_zoo.models.decision.quantized as quantized
 
     calls = []
@@ -210,8 +210,8 @@ def test_settings_change_exactly_the_modules_they_name():
     counts = install_quantized_weights(_model("qwen4").model, quantized.config.text_config)
     # 4 experts modules, and per layer the int8 layers the pattern names: attention (4) or linear attention (5),
     # the shared expert (3), and the two hyper-connections' projections (6)
-    assert counts == {"experts_int4": 4, "experts_int4_s8": 4, "experts_nf4_fused": 0,
-                      "linear_q35": 1 * 4 + 3 * 5 + 4 * (3 + 6),
+    assert counts == {"experts_int4": 4, "experts_int4_s8": 4, "experts_nf4_fused": 0, "experts_nf4_w4a16": 0,
+                      "experts_nf4_expand_kernel": 0, "linear_q35": 1 * 4 + 3 * 5 + 4 * (3 + 6),
                       "embed_int8": 1}
     for name, module in quantized.model.named_modules():
         if name.endswith(("mlp.gate", "shared_expert_gate")):
@@ -231,7 +231,8 @@ def test_routers_are_never_stored_in_int8():
 def test_model_without_settings_is_unchanged():
     model = _model("qwen4")
     assert install_quantized_weights(model.model, model.config.text_config) == {
-        "experts_int4": 0, "experts_int4_s8": 0, "experts_nf4_fused": 0, "linear_q35": 0, "embed_int8": 0}
+        "experts_int4": 0, "experts_int4_s8": 0, "experts_nf4_fused": 0, "experts_nf4_w4a16": 0,
+        "experts_nf4_expand_kernel": 0, "linear_q35": 0, "embed_int8": 0}
     assert all(parameter.is_floating_point() for parameter in model.parameters())
 
 
@@ -240,6 +241,41 @@ def test_unsupported_settings_are_refused():
         _model("qwen4", {"linear_q35": {INT8_LAYERS: "nf4"}})
     with pytest.raises(ValueError, match="needs NF4 experts"):
         _model("qwen4", {"experts_int4_s8": True})
+    with pytest.raises(ValueError, match="needs NF4 experts"):
+        _model("qwen4", {"experts_nf4_expand_kernel": True})
+    with pytest.raises(ValueError, match="dequant_kernel must be triton"):
+        _model("qwen4", {**SETTINGS["nf4"], "dequant_kernel": "torch"})
+
+
+def test_dequant_kernel_triton_turns_on_the_nf4_expansion_kernel():
+    # The setting's other name, which applies to whatever NF4 experts there are
+    for extra in ({"dequant_kernel": "triton"}, {"experts_nf4_expand_kernel": True}):
+        settings = {**SETTINGS["nf4_s8"], **extra}
+        model = _model("qwen4", settings)
+        experts = [m for m in model.modules() if "gate_up_proj_s" in m._parameters]
+        assert experts and all(getattr(m, "nf4_expand_kernel", False) for m in experts)
+    without_experts = _model("qwen4", {"dequant_kernel": "triton"}).config.text_config
+    counts = install_quantized_weights(_model("qwen4").model, without_experts)
+    assert counts["experts_nf4_expand_kernel"] == 0  # no NF4 experts, nothing to change
+
+
+@pytest.mark.parametrize("setting", ["nf4", "nf4_s8"])
+def test_nf4_experts_expanded_in_one_kernel_answer_bitwise_as_without_it(setting, monkeypatch):
+    if not torch.cuda.is_available():
+        pytest.skip("the kernel needs a GPU")
+    pytest.importorskip("triton")
+    import hmf.model.hybrid_zoo.models.decision.quantized_kernels as kernels
+
+    calls = []
+    original = kernels.expand_nf4
+    monkeypatch.setattr(kernels, "expand_nf4", lambda *a: (calls.append(1), original(*a))[1])
+    plain, _ = _quantized_pair("qwen4", setting)
+    kernel = _model("qwen4", {**SETTINGS[setting], "experts_nf4_expand_kernel": True})
+    kernel.load_state_dict(plain.state_dict())  # strict: the setting adds no state_dict entry
+    batch = _batch([40, 23, 9], [3, 5, 2])
+    torch.testing.assert_close(_log_probs(kernel, batch), _log_probs(plain, batch), rtol=0, atol=0)
+    # Every experts module expanded both of its weights with the kernel, and the plain model never did
+    assert len(calls) == 2 * sum("gate_up_proj_s" in m._parameters for m in kernel.modules())
 
 
 def test_saved_quantized_model_reloads_its_stored_weights_and_answers_as_its_decoded_weights(tmp_path):

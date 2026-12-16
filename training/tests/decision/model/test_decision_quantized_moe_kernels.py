@@ -1,9 +1,13 @@
 """
-Tests for the fused NF4 mixture-of-experts kernels (models/decision/nf4_moe_kernels.py) and their setting,
+Tests for the fused NF4 mixture-of-experts kernels (models/decision/quantized_moe_kernels.py) and their setting,
 experts_nf4_fused (models/decision/quantized.py). The kernels are compared with the plain path, which expands the
 experts to bfloat16 and runs the stock computation, at the sizes of Qwen4 (256 experts) and Qwen3.6 (192 experts) with
 random codes and scales, and on a tiny Qwen4 decision model whose sizes fit the kernels' tiles. They need a GPU and
 Triton, and the graph runner's test the flash_attn package too.
+
+The grouped W4A16 product (nf4_moe_w4a16, the experts_nf4_w4a16 setting) is compared with a float32 reference of the
+same NF4 experts, against which its error must be at most twice that of the bfloat16 plain path, with plain and 8-bit
+scales, up to and beyond the 8,192 pairs of the fused kernels' routing, whose PyTorch routing must give the same rows.
 """
 
 import pytest
@@ -140,7 +144,7 @@ def test_fused_kernels_run_only_small_calls_without_gradients(monkeypatch):
     experts = _experts(SIZES["qwen4"])
     fused_nf4_experts(experts, {"max_pairs": 64})
     calls = []
-    import hmf.model.hybrid_zoo.models.decision.nf4_moe_kernels as kernels
+    import hmf.model.hybrid_zoo.models.decision.quantized_moe_kernels as kernels
 
     original = kernels.nf4_moe_fused
     monkeypatch.setattr(kernels, "nf4_moe_fused", lambda *a, **k: (calls.append(1), original(*a, **k))[1])
@@ -286,3 +290,115 @@ def test_graph_runner_records_qwen4_with_fused_experts(ngram):
     finally:
         torch.cuda.set_sync_debug_mode("default")
     assert runner(*prompts) == answers
+
+
+# The grouped W4A16 product
+
+
+def _w4a16_experts(num_experts=8, hidden=512, intermediate=128, group=32, s8=False, seed=0):
+    """Random NF4 experts as nf4_experts stores them, with their codes and their scales, or the scales' 8-bit codes."""
+    generator = torch.Generator(device="cuda").manual_seed(seed)
+
+    def codes(rows, inputs):
+        shape = (num_experts, rows, inputs // 2)
+        return torch.randint(0, 256, shape, generator=generator, device="cuda").to(torch.uint8)
+
+    def scales(rows, inputs):
+        if not s8:
+            plain = torch.rand(num_experts, rows, inputs // group, generator=generator, device="cuda") * 0.05 + 0.01
+            return plain.to(torch.bfloat16), None
+        shape = (num_experts, rows, inputs // group)
+        code = torch.randint(0, 256, shape, generator=generator, device="cuda").to(torch.uint8)
+        steps = torch.stack([torch.full((num_experts, rows), 0.01), torch.full((num_experts, rows), 2e-4)], -1)
+        return code, steps.to(torch.bfloat16).cuda()
+
+    gate_up, (gate_up_scales, gate_up_steps) = codes(2 * intermediate, hidden), scales(2 * intermediate, hidden)
+    down, (down_scales, down_steps) = codes(hidden, intermediate), scales(hidden, intermediate)
+    return gate_up, gate_up_scales, down, down_scales, gate_up_steps, down_steps
+
+
+def _expanded_weights(packed, scales, steps):
+    """The 16-bit weights that the plain path multiplies by, from dequantize_nf4, with 8-bit scales decoded first."""
+    from hmf.model.hybrid_zoo.models.decision.quantized import _nf4_levels
+
+    if steps is not None:
+        scales = (steps[..., :1] + scales.float() * steps[..., 1:]).to(torch.bfloat16)
+    return dequantize_nf4(packed, scales, _nf4_levels(scales))
+
+
+def _experts_reference(x, index, weights, gate_up, down, dtype):
+    """The experts' output with these 16-bit weights, each expert's products and activation in dtype, summed in fp32."""
+    import torch.nn.functional as F
+
+    tokens, hidden = x.shape
+    intermediate = gate_up.shape[1] // 2
+    out = torch.zeros(tokens, hidden, dtype=torch.float32, device=x.device)
+    for e in range(gate_up.shape[0]):
+        t, j = (index == e).nonzero(as_tuple=True)
+        if t.numel() == 0:
+            continue
+        xe = x[t].to(dtype)
+        h = F.silu(xe @ gate_up[e, :intermediate].to(dtype).T) * (xe @ gate_up[e, intermediate:].to(dtype).T)
+        y = (h @ down[e].to(dtype).T) * weights[t, j, None].to(dtype)
+        out.index_add_(0, t, y.float())
+    return out
+
+
+def _routed(tokens, k, num_experts=8, seed=0):
+    generator = torch.Generator(device="cuda").manual_seed(seed + 7)
+    x = (torch.randn(tokens, 512, generator=generator, device="cuda") * 0.5).to(torch.bfloat16)
+    weights, index = torch.randn(tokens, num_experts, generator=generator, device="cuda").softmax(-1).topk(k, dim=-1)
+    return x, index, (weights / weights.sum(-1, keepdim=True)).to(torch.bfloat16)
+
+
+@pytest.mark.parametrize("tokens,k", [(5, 2), (37, 8), (300, 8), (2000, 8)])  # 16,000 pairs, past route's 8,192
+@pytest.mark.parametrize("s8", [False, True])
+def test_w4a16_matches_the_expanded_experts_within_bf16_rounding(tokens, k, s8):
+    from hmf.model.hybrid_zoo.models.decision.quantized_moe_kernels import nf4_moe_w4a16
+
+    gu, gs, dn, ds, gs2, ds2 = _w4a16_experts(s8=s8, seed=tokens)
+    x, index, weights = _routed(tokens, k, seed=tokens)
+    gate_up, down = _expanded_weights(gu, gs, gs2), _expanded_weights(dn, ds, ds2)
+    reference = _experts_reference(x, index, weights, gate_up, down, torch.float32)
+    plain = _experts_reference(x, index, weights, gate_up, down, torch.bfloat16)
+    out = nf4_moe_w4a16(x, index, weights, gu, gs, dn, ds, gs2, ds2, block_k=64)
+    wide = nf4_moe_w4a16(x, index, weights, gu, gs, dn, ds, gs2, ds2, block_k=128, block_n=128)
+    plain_error = (plain - reference).abs().max().item()
+    assert out.shape == x.shape and out.dtype == x.dtype
+    assert (out.float() - reference).abs().max().item() <= 2 * plain_error
+    assert (wide.float() - reference).abs().max().item() <= 2 * plain_error
+    assert torch.equal(out, nf4_moe_w4a16(x, index, weights, gu, gs, dn, ds, gs2, ds2, block_k=64))
+
+
+def test_large_routing_gives_the_rows_of_the_kernel_routing():
+    from hmf.model.hybrid_zoo.models.decision.quantized_moe_kernels import route, route_large
+
+    _, index, _ = _routed(300, 8, num_experts=16)
+    kernel, large = route(index, 16, 32), route_large(index, 16, 32)
+    for i in (2, 3, 4):  # each expert's first row and count, and the running total of tiles
+        assert torch.equal(kernel[i], large[i])
+    assert kernel[5] == large[5]
+    # The same pairs in each expert's rows, in any order
+    for start, count in zip(kernel[2].tolist(), kernel[3].tolist()):
+        for i in (0, 1):
+            assert sorted(kernel[i][start:start + count].tolist()) == sorted(large[i][start:start + count].tolist())
+
+
+def test_w4a16_setting_installs_and_refuses_what_does_not_fit():
+    from hmf.model.hybrid_zoo.models.decision.quantized import w4a16_nf4_experts
+
+    gu, gs, dn, ds, _, _ = _w4a16_experts()
+    module = torch.nn.Module()
+    for name, value in (("gate_up_proj", gu), ("gate_up_proj_s", gs), ("down_proj", dn), ("down_proj_s", ds)):
+        module.register_parameter(name, torch.nn.Parameter(value, requires_grad=False))
+    module.forward = lambda *args: "previous"
+    with pytest.raises(ValueError, match="unknown"):
+        w4a16_nf4_experts(module, {"tile": 4})
+    with pytest.raises(ValueError, match="tiles"):
+        w4a16_nf4_experts(module, {"block_k": 48})
+    assert w4a16_nf4_experts(module, {"max_pairs": 64}) == 1
+    x, index, weights = _routed(16, 8)  # 128 pairs, more than max_pairs, so the previous forward runs
+    assert module.forward(x, index, weights) == "previous"
+    x, index, weights = _routed(4, 8)
+    with torch.no_grad():
+        assert module.forward(x, index, weights).shape == x.shape

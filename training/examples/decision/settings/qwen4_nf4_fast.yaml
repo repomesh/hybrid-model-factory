@@ -1,0 +1,47 @@
+# Settings that make a Qwen4 decision model whose experts are stored in NF4 (experts_int4) faster, set in its config
+# when it loads, without changing the saved checkpoint, namely the settings of qwen4_fast.yaml and the NF4 experts'.
+# Every setting is off unless set here, and each gives the model's answers with the same bits unless its comment says
+# otherwise. Each needs a GPU and Triton, and runs PyTorch's operations wherever it cannot run.
+#
+#   hmf decision-serve path/to/decision-model --model_settings examples/decision/settings/qwen4_nf4_fast.yaml
+#
+# A model without NF4 experts refuses the last section's settings, so it takes qwen4_fast.yaml instead.
+
+### The selection of the tokens each query attends to, for prompts longer than the budget ###
+indexer_scores_by_prompt:      # each prompt of a batch scored alone, so the indexer never copies its keys per query
+  one_gemm: true               # the indexer's product as one GEMM, for the shapes where cuBLAS gives the same bits
+  fused_sum: true              # its relu, sum over the heads, and scale in one pass
+  fused_gemm: true             # the product and that sum in one pass, for the shapes where it gives the same bits
+  fused_positions: true        # the steps after the top-k, from the best groups to key positions, in one pass
+  filtered_topk: true          # the top-k over filtered candidates, from 32,768 tokens on
+  # query_chunk: 16384         # the queries scored in blocks, which saves memory past 64k tokens. It may change the
+                               # last bits of the scores, so it is left off.
+
+### Attention over the selected tokens only, for prompts longer than the budget ###
+selected_attention_kernel:     # each query attends over its selected keys only, not over every key with a dense mask
+  min_length: 6144             # from this padded length on, below which the masked path is faster. The kernel sums
+                               # the attention in another order, so it changes the answers by rounding only.
+
+### CUDA graphs, with the graph runner (cuda_graphs: true), for prompts longer than the budget ###
+graph_long_max_length: 8192    # the most tokens (rows times padded length) of a batch beyond the budget that gets a
+                               # graph. Its answers are those of the same batch without a graph, padded to the bucket.
+
+### Steps of every layer fused into single passes, at any prompt length ###
+fused_injection: true          # the decoder layer's two updates of its four streams
+fused_gated_norm: true         # the linear-attention layers' gated norm
+gdn_contiguous_inputs: true    # the linear-attention layers' query, key, and value made contiguous
+router_topk: true              # the experts router's top-k, from 1,024 tokens on, or in a CUDA graph
+experts_fused_weighted_sum: true   # the experts' unsort and weighted sum
+experts_fused_gate: true       # the experts' silu(gate) * up
+
+### The n-gram tables, with decision_ngram_device: cpu ###
+ngram_rows_pinned: true        # the rows gathered into page-locked memory, so that their copy to the GPU is faster
+
+### The NF4 experts ###
+experts_nf4_fused:             # fused kernels that read the NF4 weights directly, in small calls
+  max_pairs: 8192              # calls of at most this many token-expert pairs (1,024 tokens of 8 experts each)
+experts_nf4_w4a16:             # a grouped product that expands the NF4 weights in registers, in calls up to max_pairs
+  max_pairs: 40960             # about 5,000 tokens, beyond which expanding every expert is faster for 256 experts
+                               # (fewer experts pass that point sooner). It sums the products in another order than
+                               # the expansion, so it changes the answers by rounding only.
+experts_nf4_expand_kernel: true    # larger calls expand the experts in one Triton kernel, with PyTorch's bits
