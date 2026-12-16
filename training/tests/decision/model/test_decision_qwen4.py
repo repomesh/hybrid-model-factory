@@ -801,3 +801,67 @@ def test_graphs_beyond_the_budget_answer_as_the_pass_without_them(converted):
             assert max(abs(x - y) for x, y in zip(a, b)) < 1e-2
         # A second call replays the graph, with the same answers exactly
         assert long(*prompts) == graphed
+
+
+@needs_cuda
+def test_pinned_ngram_rows_answer_bit_identically(converted):
+    def answers(pinned):
+        config = DecisionConfig.from_pretrained(converted["output_dir"])
+        config.decision_ngram_device = "cpu"
+        if pinned:
+            config.text_config.ngram_rows_pinned = True
+        model = AutoModel.from_pretrained(converted["output_dir"], config=config, dtype=torch.float32)
+        model = model.to("cuda").to(torch.bfloat16).eval()
+        tables = _tables(model)
+        marked = [hasattr(vars(table).get("forward"), "pinned_rows") for table in tables]
+        rows = tables[0](torch.tensor([[1, 2, 3]]))
+        with torch.no_grad():
+            return model(**_inputs(_encoded(converted))).log_probs, marked, rows.is_pinned()
+
+    (plain, plain_marked, plain_pinned), (pinned, marked, is_pinned) = answers(False), answers(True)
+    assert not any(plain_marked) and not plain_pinned
+    assert marked and all(marked) and is_pinned
+    assert torch.equal(plain, pinned)
+
+
+# Each fused step's setting, and the function it marks with an attribute of that name: a module's forward, or the
+# experts' _apply_gate
+FUSED_STEPS = [
+    ("fused_injection", "forward", "fused_injection"),
+    ("fused_gated_norm", "forward", "fused_gated_norm"),
+    ("gdn_contiguous_inputs", "forward", "gdn_contiguous_inputs"),
+    ("router_topk", "forward", "router_topk"),
+    ("experts_fused_weighted_sum", "forward", "fused_weighted_sum"),
+    ("experts_fused_gate", "_apply_gate", "fused_gate"),
+]
+
+
+@needs_cuda
+@pytest.mark.parametrize("setting,function,marker", FUSED_STEPS)
+def test_fused_steps_answer_bit_identically(converted, setting, function, marker, monkeypatch):
+    from hmf.model.hybrid_zoo.models.decision import fused_layers
+
+    # The tiny model's layers are narrow, and its prompts are short, so the split runs in blocks of 16 columns, and
+    # the router's kernel takes every call
+    monkeypatch.setattr(fused_layers, "GDN_BLOCK_COLUMNS", 16)
+    monkeypatch.setattr(fused_layers, "ROUTER_MIN_TOKENS", 0)
+    splits = []
+    split = fused_layers.split_contiguous
+    monkeypatch.setattr(fused_layers, "split_contiguous", lambda *a: splits.append(1) or split(*a))
+
+    def answers(on):
+        config = DecisionConfig.from_pretrained(converted["output_dir"])
+        config.decision_attention = "bidirectional"
+        config.decision_indexed_attention = "sparse"
+        if on:
+            setattr(config.text_config, setting, True)
+        model = AutoModel.from_pretrained(converted["output_dir"], config=config, dtype=torch.bfloat16)
+        model = model.to(DEVICE).eval()
+        fused = sum(1 for m in model.modules() if getattr(vars(m).get(function), marker, False))
+        with torch.no_grad():
+            return model(**_inputs(_encoded(converted))).log_probs, fused
+
+    (plain, none), (fused, modules) = answers(False), answers(True)
+    assert none == 0 and modules > 0
+    assert torch.equal(plain, fused)
+    assert setting != "gdn_contiguous_inputs" or splits  # the split ran, rather than fell back

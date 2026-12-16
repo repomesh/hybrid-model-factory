@@ -69,7 +69,8 @@ from transformers.utils import ModelOutput
 from hmf.model.model_utils.allgather_sp_helper import ZigZagGatherScatter, get_zigzag_indices
 
 from .configuration_decision import DecisionConfig
-from .cpu_tables import freeze_ngram_tables, ignore_ngram_tables_in_ddp, keep_ngram_tables_on_cpu
+from .cpu_tables import freeze_ngram_tables, ignore_ngram_tables_in_ddp, keep_ngram_tables_on_cpu, pin_ngram_rows
+from .fused_layers import install_fused_layers
 from .indexed_attention import (
     install_bidirectional_indexing,
     install_indexer_scores_by_prompt,
@@ -670,12 +671,17 @@ class DecisionModel(PreTrainedModel):
                 )
             freeze_ngram_tables(self.model)
             ignore_ngram_tables_in_ddp(self)
+            # Their rows gathered into page-locked memory, with the opt-in setting
+            pin_ngram_rows(self.model, getattr(config.text_config, "ngram_rows_pinned", False))
         # Set by the training workflow when sequence parallelism is enabled
         self.sequence_parallel_group = None
         if getattr(config.text_config, "moe_topk_renormalize", True) is False:
             keep_topk_weights(self.model, getattr(config.text_config, "moe_topk_norm_k", None))
         # Weights stored in 4 or 8 bits, which their modules expand as they run (see quantized.py)
         install_quantized_weights(self.model, config.text_config)
+        # Steps of Qwen4's layers fused into single passes, with the same bits, with their opt-in settings (see
+        # fused_layers.py). They wrap the forwards that install_quantized_weights may have changed.
+        install_fused_layers(self.model, config.text_config)
 
         self.post_init()
 

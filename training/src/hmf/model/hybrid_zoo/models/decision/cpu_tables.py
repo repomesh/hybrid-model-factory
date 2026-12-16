@@ -22,6 +22,9 @@ are not supported.
 Reading rows from a table in CPU memory makes the CPU wait for the GPU, which a CUDA graph cannot record. NGramRows
 lets a graph read them from fixed GPU buffers instead. The n-gram embeddings that own such tables return the buffers
 while the graph is recorded, and the buffers are filled outside the graph before each replay.
+
+With the opt-in ngram_rows_pinned setting (pin_ngram_rows), the tables gather their rows into page-locked memory, so
+that the rows' copy to the GPU runs at the bus's full speed, with the same values.
 """
 
 import contextlib
@@ -144,3 +147,38 @@ class NGramRows:
         finally:
             for embedding in self.embeddings:
                 vars(embedding).pop(ROWS_ATTRIBUTE, None)
+
+
+def _pinned_rows(table: nn.Embedding, method: Callable) -> Callable:
+    """
+    A CPU table's forward that gathers its rows into page-locked memory, with the same values, since an embedding's
+    forward is an index_select of its rows. A table on another device, a call that needs gradients, and an embedding
+    with a max_norm run the previous forward.
+    """
+
+    @functools.wraps(method)
+    def forward(ids: torch.Tensor) -> torch.Tensor:
+        weight = table.weight
+        if (weight.device.type != "cpu" or ids.device.type != "cpu" or weight.dim() != 2 or table.max_norm is not None
+                or not torch.cuda.is_available() or (torch.is_grad_enabled() and weight.requires_grad)):
+            return method(ids)
+        out = torch.empty((*ids.shape, weight.shape[1]), dtype=weight.dtype, pin_memory=True)
+        torch.index_select(weight, 0, ids.reshape(-1), out=out.view(-1, weight.shape[1]))
+        return out
+
+    forward.pinned_rows = True
+    return forward
+
+
+def pin_ngram_rows(module: nn.Module, enabled: bool) -> int:
+    """
+    Makes every n-gram table of module that is kept in CPU memory return its rows in page-locked memory
+    (ngram_rows_pinned), and returns the number of tables changed.
+    """
+    if not enabled:
+        return 0
+    tables = [table for _, table in ngram_tables(module) if table.weight.device.type in ("cpu", "meta")]
+    for table in tables:
+        if not hasattr(vars(table).get("forward"), "pinned_rows"):
+            table.forward = _pinned_rows(table, table.forward)
+    return len(tables)

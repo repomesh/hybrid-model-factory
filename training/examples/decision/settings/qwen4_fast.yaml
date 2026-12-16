@@ -28,3 +28,14 @@ selected_attention_kernel:     # each query attends over its selected keys only,
 ### CUDA graphs, with the graph runner (cuda_graphs: true), for prompts longer than the budget ###
 graph_long_max_length: 8192    # the most tokens (rows times padded length) of a batch beyond the budget that gets a
                                # graph. Its answers are those of the same batch without a graph, padded to the bucket.
+
+### Steps of every layer fused into single passes, at any prompt length ###
+fused_injection: true          # the decoder layer's two updates of its four streams
+fused_gated_norm: true         # the linear-attention layers' gated norm
+gdn_contiguous_inputs: true    # the linear-attention layers' query, key, and value made contiguous
+router_topk: true              # the experts router's top-k, from 1,024 tokens on, or in a CUDA graph
+experts_fused_weighted_sum: true   # the experts' unsort and weighted sum
+experts_fused_gate: true       # the experts' silu(gate) * up
+
+### The n-gram tables, with decision_ngram_device: cpu ###
+ngram_rows_pinned: true        # the rows gathered into page-locked memory, so that their copy to the GPU is faster
